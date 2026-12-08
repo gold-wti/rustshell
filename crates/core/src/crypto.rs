@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
@@ -8,13 +10,44 @@ use rand::RngCore;
 
 const NONCE_LEN: usize = 12;
 
-/// 简易凭据加密器（MVP 用本地派生的 32 字节密钥；后续可接入主密码 / 系统 Keyring）
+/// 凭据加密器（每机随机 32 字节密钥持久化到受限权限文件；后续可平滑升级主密码/云同步）
 #[derive(Clone)]
 pub struct Vault {
     cipher: Aes256Gcm,
 }
 
 impl Vault {
+    pub fn from_raw_key(key: &[u8; 32]) -> Result<Self> {
+        let cipher =
+            Aes256Gcm::new_from_slice(key).map_err(|e| anyhow!("invalid AES key: {e}"))?;
+        Ok(Self { cipher })
+    }
+
+    /// 加载或生成 32 字节每机随机密钥文件（Unix 下权限设为 0600）
+    pub fn load_or_create_keyfile(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if path.exists() {
+            let bytes = std::fs::read(path)?;
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return Self::from_raw_key(&key);
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        std::fs::write(path, &key)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Self::from_raw_key(&key)
+    }
+
     pub fn from_passphrase(passphrase: &str, salt: &[u8]) -> Result<Self> {
         let mut key = [0u8; 32];
         Argon2::default()

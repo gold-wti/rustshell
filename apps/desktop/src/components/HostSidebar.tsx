@@ -10,10 +10,11 @@ import {
   Play,
   Plus,
   Server,
+  ShieldOff,
   Trash2,
   X,
 } from "lucide-react";
-import { HostConfig } from "../api/tauri";
+import { clearHostFingerprint, HostConfig } from "../api/tauri";
 
 interface Props {
   hosts: HostConfig[];
@@ -283,6 +284,17 @@ export function HostSidebar({
                 )}
               </div>
               <div className="my-1 border-t border-zinc-800" />
+              <button
+                onClick={() => {
+                  const target = menu.host;
+                  setMenu(null);
+                  clearHostFingerprint(target.host, target.port).catch(() => {});
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-amber-400 hover:bg-sky-600 hover:text-white"
+              >
+                <ShieldOff className="h-3.5 w-3.5" />
+                <span>重置已信任指纹</span>
+              </button>
               <button
                 onClick={() => {
                   const target = menu.host;

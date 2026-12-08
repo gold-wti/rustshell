@@ -4,9 +4,10 @@ use finalshell_core::{
     crypto::Vault, Database, DbConnectionConfig, DbConnectionInput, HostConfig, HostInput,
 };
 use finalshell_db::{ColumnSchema, DbManager, QueryResult, TableInfo};
+use finalshell_mcp::{McpConfig, McpController, McpStateSnapshot};
 use finalshell_ssh::{
     CrontabResult, DockerListResult, ServerMetrics, SessionManager, SftpDirListing, SystemInfo,
-    SystemdListResult,
+    SystemdListResult, TransferProgress,
 };
 use tauri::{
     ipc::{Channel, InvokeResponseBody},
@@ -14,9 +15,10 @@ use tauri::{
 };
 
 pub struct AppState {
-    pub db: Database,
+    pub db: Arc<Database>,
     pub sessions: Arc<SessionManager>,
     pub db_manager: Arc<DbManager>,
+    pub mcp: Arc<McpController>,
 }
 
 #[tauri::command]
@@ -32,6 +34,18 @@ fn host_save(state: State<'_, AppState>, input: HostInput) -> Result<HostConfig,
 #[tauri::command]
 fn host_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.db.delete_host(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn host_clear_fingerprint(
+    state: State<'_, AppState>,
+    host: String,
+    port: u16,
+) -> Result<(), String> {
+    state
+        .db
+        .clear_host_fingerprint(&host, port)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -150,10 +164,13 @@ async fn sftp_upload(
     session_id: String,
     local_path: String,
     remote_path: String,
+    on_progress: Channel<TransferProgress>,
 ) -> Result<u64, String> {
     state
         .sessions
-        .sftp_upload(&session_id, &local_path, &remote_path)
+        .sftp_upload(&session_id, &local_path, &remote_path, move |p| {
+            let _ = on_progress.send(p);
+        })
         .await
         .map_err(|e| e.to_string())
 }
@@ -164,10 +181,13 @@ async fn sftp_download(
     session_id: String,
     remote_path: String,
     local_path: String,
+    on_progress: Channel<TransferProgress>,
 ) -> Result<u64, String> {
     state
         .sessions
-        .sftp_download(&session_id, &remote_path, &local_path)
+        .sftp_download(&session_id, &remote_path, &local_path, move |p| {
+            let _ = on_progress.send(p);
+        })
         .await
         .map_err(|e| e.to_string())
 }
@@ -558,6 +578,39 @@ async fn db_execute_sql(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn mcp_get_state(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
+    Ok(state.mcp.snapshot().await)
+}
+
+#[tauri::command]
+async fn mcp_update_config(
+    state: State<'_, AppState>,
+    config: McpConfig,
+) -> Result<McpStateSnapshot, String> {
+    state
+        .mcp
+        .update_config(config)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mcp_start(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
+    state.mcp.start().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mcp_stop(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
+    Ok(state.mcp.stop().await)
+}
+
+#[tauri::command]
+async fn mcp_clear_logs(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
+    state.mcp.clear_logs().await;
+    Ok(state.mcp.snapshot().await)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -565,15 +618,35 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let db_path = data_dir.join("rustshell.db");
-            // MVP 使用固定本地盐值派生密钥；后续接入主密码解锁与系统 Keyring
-            let vault = Vault::from_passphrase("rustshell-local-mvp-key", b"rustshell-salt-v1")
-                .map_err(|e| e.to_string())?;
-            let db = Database::open(&db_path, vault).map_err(|e| e.to_string())?;
+            let key_path = data_dir.join("vault.key");
+
+            // 每机随机 32 字节密钥（0600 权限），并自动无缝迁移旧版固定密钥加密的历史凭据
+            let vault = Vault::load_or_create_keyfile(&key_path).map_err(|e| e.to_string())?;
+            let db = Arc::new(Database::open(&db_path, vault).map_err(|e| e.to_string())?);
+            if let Ok(legacy) =
+                Vault::from_passphrase("rustshell-local-mvp-key", b"rustshell-salt-v1")
+            {
+                let _ = db.migrate_legacy_vault(&legacy);
+            }
+
+            let sessions = Arc::new(SessionManager::new(Arc::clone(&db)));
+            let db_manager = Arc::new(DbManager::new());
+            let mcp = Arc::new(McpController::new(
+                data_dir.join("mcp_config.json"),
+                Arc::clone(&db),
+                Arc::clone(&sessions),
+                Arc::clone(&db_manager),
+            ));
+            let mcp_boot = Arc::clone(&mcp);
+            tauri::async_runtime::spawn(async move {
+                mcp_boot.auto_start_if_enabled().await;
+            });
 
             app.manage(AppState {
                 db,
-                sessions: Arc::new(SessionManager::new()),
-                db_manager: Arc::new(DbManager::new()),
+                sessions,
+                db_manager,
+                mcp,
             });
             Ok(())
         })
@@ -581,6 +654,7 @@ pub fn run() {
             host_list,
             host_save,
             host_delete,
+            host_clear_fingerprint,
             group_list,
             group_create,
             group_rename,
@@ -623,6 +697,11 @@ pub fn run() {
             db_list_tables,
             db_table_schema,
             db_execute_sql,
+            mcp_get_state,
+            mcp_update_config,
+            mcp_start,
+            mcp_stop,
+            mcp_clear_logs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

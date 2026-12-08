@@ -21,3 +21,4 @@ tauri-plugin-dialog = "2"
 finalshell-core = { path = "../../../crates/core" }
 finalshell-ssh = { path = "../../../crates/ssh" }
 finalshell-db = { path = "../../../crates/db" }
+finalshell-mcp = { path = "../../../crates/mcp" }

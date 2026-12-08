@@ -10,6 +10,7 @@
 - **Rust 后端**：Cargo Workspace，`tokio` 异步运行时
   - SSH / SFTP：`russh` 0.50（纯 Rust 全异步）+ `russh-sftp` 2.4 + `tar` + `flate2`
   - 数据库引擎：`sqlx` 0.8（纯 Rust 全异步，支持 MySQL / PostgreSQL，`tls-rustls-ring`）
+  - 内置 MCP Server：`axum` 0.8（Streamable HTTP `127.0.0.1:<port>/mcp`，Bearer Token 鉴权，实时细粒度权限）
   - 存储与加密：`rusqlite`（`bundled`）+ `argon2` + `aes-gcm`
   - 会话注册表：`dashmap`
 - **Web 前端**：React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + Zustand + `@xterm/xterm`（WebGL 自动降级）+ `lucide-react`
@@ -34,7 +35,9 @@
 │   │   └── src/lib.rs
 │   ├── ssh/                             # SSH 会话池、PTY、SFTP、监控采集、打包传输、本地端口转发隧道
 │   │   └── src/{lib,manager,sftp,monitor,ops}.rs
-│   └── db/                              # 基于 sqlx 的 MySQL / PostgreSQL 异步查询引擎
+│   ├── db/                              # 基于 sqlx 的 MySQL / PostgreSQL 异步查询引擎
+│   │   └── src/lib.rs
+│   └── mcp/                             # 内置 Streamable HTTP MCP Server（16 个工具 + 8 项实时权限 + 审计日志）
 │       └── src/lib.rs
 └── apps/desktop/                        # Tauri 2.x 桌面应用
     ├── package.json
@@ -59,13 +62,17 @@
             ├── CronPanel.tsx            # Crontab 可视化编辑器 + 源码模式
             ├── DbSidebar.tsx            # 数据库连接列表与右键菜单
             ├── DbConnModal.tsx          # 新建/编辑数据库连接（支持选择 SSH 隧道主机）
-            └── DbWorkspace.tsx          # 独立数据库工作区 Tab（库表树 + SQL 编辑器 + 分页/结构/导出）
+            ├── DbWorkspace.tsx          # 独立数据库工作区 Tab（库表树 + SQL 编辑器 + 分页/结构/导出）
+            └── McpModal.tsx             # 内置 MCP Server 启停、权限档位/细粒度勾选、JSON 复制与审计日志
 ```
 
 ---
 
 ## 3. 已完成功能清单
 
+- **内置 MCP Server（供 AI 客户端调用）**：
+  - 本地 Streamable HTTP 服务（默认 `http://127.0.0.1:17920/mcp` + Bearer Token），共享桌面端 SSH / DB 连接池，绝不暴露原始密码/私钥。
+  - 桌面端右上角 `MCP` 窗口支持：**一键启停**、端口与 Token 管理、**「只读模式 / 所有权限」两档预设** + **8 项细粒度权限复选框实时生效**、一键复制 AI 客户端接入 JSON、实时 AI 调用审计日志。
 - **主机管理 & 加密存储**：主机增删改查、可折叠文件夹分组（`host_groups` 表持久化 + 右键菜单新建/重命名/删除文件夹与移动主机）、密码 / 私钥认证、SQLite WAL 持久化、AES-256-GCM 凭据加密。
 - **多标签 SSH 终端 & 标签右键管理**：`russh` PTY 双向流 + Tauri 2 二进制 `Channel<InvokeResponseBody>` 零拷贝推送 + 自动 resize；支持从 Docker 卡片复用宿主机连接一键新开容器独立终端 Tab；顶部标签右键菜单支持 **复制标签 / 连接 / 连接全部 / 断开（保留输出） / 关闭 / 关闭其他 / 关闭全部**。
 - **Docker / Systemd / 定时任务快捷管理（底部多功能面板：`文件 (SFTP)` | `Docker` | `Systemd` | `定时任务`）**：
@@ -112,7 +119,7 @@ cd apps/desktop && pnpm tauri dev
 1. **禁止使用 `window.prompt()` / `window.confirm()`**：macOS WKWebView 默认静默拦截，所有交互弹窗必须使用 React 自定义组件。
 2. **pnpm 12 构建脚本白名单**：`apps/desktop/pnpm-workspace.yaml` 已配置 `allowBuilds: { esbuild: true }`，不要删掉。
 3. **SFTP 与监控共享连接**：所有新增 SSH 子操作（如进程管理、端口监听）均应复用 `SshSessionHandle::exec_command` / `exec_checked`，不要重复建 TCP 连接。
-4. **当前密钥派生**：`src-tauri/src/lib.rs` 中 MVP 阶段使用固定本地 passphrase 派生 Vault 密钥，后续做云同步前需升级为用户主密码 + 系统 Keyring。
+4. **本地加密密钥**：`src-tauri/src/lib.rs` 在 `app_data_dir/vault.key` 自动生成每机随机 32 字节密钥（`0600` 权限），并兼容无缝重加密迁移旧版固定密钥数据；未来做多设备云同步时再升级为用户主密码派生。
 
 ---
 

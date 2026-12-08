@@ -8,4 +8,4 @@ pub use monitor::{DiskStat, NetInterfaceStat, ProcessStat, ServerMetrics, System
 pub use ops::{
     CronJob, CrontabResult, DockerContainer, DockerListResult, SystemdListResult, SystemdUnit,
 };
-pub use sftp::{SftpDirListing, SftpFileEntry};
+pub use sftp::{SftpDirListing, SftpFileEntry, TransferProgress};

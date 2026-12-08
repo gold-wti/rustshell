@@ -1,9 +1,9 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
-use finalshell_core::{AuthType, HostConfig};
+use finalshell_core::{AuthType, Database, HostConfig};
 use finalshell_transport::connect_stream;
 use russh::client;
 use russh_sftp::client::SftpSession;
@@ -15,7 +15,7 @@ use crate::monitor::{
     self, MonitorState, ServerMetrics, SystemInfo, COLLECT_METRICS_CMD, COLLECT_SYSINFO_CMD,
 };
 use crate::ops::{self, CrontabResult, DockerListResult, SystemdListResult};
-use crate::sftp::{self, SftpDirListing};
+use crate::sftp::{self, SftpDirListing, TransferProgress};
 
 pub type SessionId = String;
 
@@ -33,18 +33,39 @@ impl Drop for LocalTunnel {
     }
 }
 
-/// 客户端 SSH 回调（MVP 默认接受公钥，后续可接入 known_hosts 校验弹窗）
-pub struct ClientHandler;
+/// 客户端 SSH 回调（TOFU 服务器指纹校验，异常变更时拦截并附带清晰错误提示）
+pub struct ClientHandler {
+    host: String,
+    port: u16,
+    db: Arc<Database>,
+    fingerprint_err: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKey,
     ) -> std::result::Result<bool, Self::Error> {
-        Ok(true)
+        let fp = server_public_key
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        match self.db.verify_or_trust_host_key(&self.host, self.port, &fp) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                *self.fingerprint_err.lock().unwrap() = Some(e.to_string());
+                Ok(false)
+            }
+        }
     }
+}
+
+fn default_ssh_config() -> Arc<client::Config> {
+    let mut cfg = client::Config::default();
+    cfg.keepalive_interval = Some(Duration::from_secs(30));
+    cfg.keepalive_max = 3;
+    Arc::new(cfg)
 }
 
 pub enum PtyCommand {
@@ -124,16 +145,31 @@ impl SshSessionHandle {
     }
 }
 
-#[derive(Default)]
 pub struct SessionManager {
+    db: Arc<Database>,
     sessions: DashMap<SessionId, Arc<SshSessionHandle>>,
     /// 活跃的实时日志流停止信号，避免关闭弹窗后远端残留进程
     log_streams: DashMap<String, mpsc::Sender<()>>,
 }
 
 impl SessionManager {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(db: Arc<Database>) -> Self {
+        Self {
+            db,
+            sessions: DashMap::new(),
+            log_streams: DashMap::new(),
+        }
+    }
+
+    fn make_handler(&self, host: &HostConfig) -> (ClientHandler, Arc<std::sync::Mutex<Option<String>>>) {
+        let fp_err = Arc::new(std::sync::Mutex::new(None));
+        let handler = ClientHandler {
+            host: host.host.clone(),
+            port: host.port,
+            db: Arc::clone(&self.db),
+            fingerprint_err: Arc::clone(&fp_err),
+        };
+        (handler, fp_err)
     }
 
     /// 建立 SSH 连接并打开 PTY 终端，终端输出通过回调实时推送给前端 Channel
@@ -149,8 +185,17 @@ impl SessionManager {
         F: Fn(Vec<u8>) + Send + Sync + 'static,
     {
         let stream = connect_stream(&host.transport, &host.host, host.port).await?;
-        let config = Arc::new(client::Config::default());
-        let mut handle = client::connect_stream(config, stream, ClientHandler).await?;
+        let config = default_ssh_config();
+        let (handler, fp_err) = self.make_handler(host);
+        let mut handle = match client::connect_stream(config, stream, handler).await {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(msg) = fp_err.lock().unwrap().take() {
+                    return Err(anyhow!(msg));
+                }
+                return Err(e.into());
+            }
+        };
 
         let auth_ok = match host.auth_type {
             AuthType::Password => {
@@ -285,24 +330,32 @@ impl SessionManager {
         sftp::list_dir(&sftp, path).await
     }
 
-    pub async fn sftp_upload(
+    pub async fn sftp_upload<F>(
         &self,
         session_id: &str,
         local_path: &str,
         remote_path: &str,
-    ) -> Result<u64> {
+        on_progress: F,
+    ) -> Result<u64>
+    where
+        F: Fn(TransferProgress) + Send + Sync,
+    {
         let sftp = self.get_sftp(session_id).await?;
-        sftp::upload_file(&sftp, local_path, remote_path).await
+        sftp::upload_file(&sftp, local_path, remote_path, on_progress).await
     }
 
-    pub async fn sftp_download(
+    pub async fn sftp_download<F>(
         &self,
         session_id: &str,
         remote_path: &str,
         local_path: &str,
-    ) -> Result<u64> {
+        on_progress: F,
+    ) -> Result<u64>
+    where
+        F: Fn(TransferProgress) + Send + Sync,
+    {
         let sftp = self.get_sftp(session_id).await?;
-        sftp::download_file(&sftp, remote_path, local_path).await
+        sftp::download_file(&sftp, remote_path, local_path, on_progress).await
     }
 
     pub async fn sftp_mkdir(&self, session_id: &str, path: &str) -> Result<()> {
@@ -772,6 +825,139 @@ impl SessionManager {
         Ok(())
     }
 
+    /// 复用已有该主机的活跃会话；若当前未连接则静默建立一条后台 SSH 连接（供 MCP 调用）
+    pub async fn ensure_host_session(
+        &self,
+        host: &HostConfig,
+        secret: Option<String>,
+    ) -> Result<SessionId> {
+        if let Some(existing) = self
+            .sessions
+            .iter()
+            .find(|e| e.value().host_id == host.id)
+            .map(|e| e.key().clone())
+        {
+            return Ok(existing);
+        }
+
+        let stream = connect_stream(&host.transport, &host.host, host.port).await?;
+        let config = default_ssh_config();
+        let (handler, fp_err) = self.make_handler(host);
+        let mut handle = match client::connect_stream(config, stream, handler).await {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(msg) = fp_err.lock().unwrap().take() {
+                    return Err(anyhow!(msg));
+                }
+                return Err(e.into());
+            }
+        };
+
+        let auth_ok = match host.auth_type {
+            AuthType::Password => {
+                let pwd = secret.ok_or_else(|| anyhow!("missing password"))?;
+                handle
+                    .authenticate_password(&host.username, pwd)
+                    .await?
+                    .success()
+            }
+            AuthType::Key => {
+                let key_path = host
+                    .key_path
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("missing private key path"))?;
+                let key = russh::keys::load_secret_key(key_path, secret.as_deref())?;
+                handle
+                    .authenticate_publickey(
+                        &host.username,
+                        russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
+                    )
+                    .await?
+                    .success()
+            }
+        };
+        if !auth_ok {
+            return Err(anyhow!("SSH authentication failed for {}", host.username));
+        }
+
+        let (pty_tx, _pty_rx) = mpsc::channel::<PtyCommand>(1);
+        let session_id = Uuid::new_v4().to_string();
+        let session = Arc::new(SshSessionHandle {
+            id: session_id.clone(),
+            host_id: host.id.clone(),
+            pty_tx,
+            handle: Arc::new(handle),
+            sftp: OnceCell::new(),
+            monitor_state: Mutex::new(MonitorState::default()),
+        });
+        self.sessions.insert(session_id.clone(), session);
+        Ok(session_id)
+    }
+
+    /// 执行远程命令（带超时与最大输出截断，返回 stdout / stderr / exit_code，供 MCP 使用）
+    pub async fn exec_with_timeout(
+        &self,
+        session_id: &str,
+        cmd: &str,
+        timeout_secs: u64,
+        max_bytes: usize,
+    ) -> Result<(String, String, Option<u32>, bool)> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+
+        let fut = async {
+            let mut channel = session.handle.channel_open_session().await?;
+            channel.exec(true, cmd).await?;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_code = None;
+            let mut truncated = false;
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } => {
+                        if stdout.len() < max_bytes {
+                            let remain = max_bytes - stdout.len();
+                            stdout.extend_from_slice(&data[..data.len().min(remain)]);
+                            if data.len() > remain {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    russh::ChannelMsg::ExtendedData { data, .. } => {
+                        if stderr.len() < max_bytes {
+                            let remain = max_bytes - stderr.len();
+                            stderr.extend_from_slice(&data[..data.len().min(remain)]);
+                            if data.len() > remain {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    russh::ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            Ok::<_, anyhow::Error>((
+                String::from_utf8_lossy(&stdout).into_owned(),
+                String::from_utf8_lossy(&stderr).into_owned(),
+                exit_code,
+                truncated,
+            ))
+        };
+
+        tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(1, 120)), fut)
+            .await
+            .map_err(|_| anyhow!("命令执行超时（>{timeout_secs}s）"))?
+    }
+
     /// 打开本地随机端口 -> 远程 target_host:target_port 的 SSH 隧道（优先复用已连上的 SSH 会话）
     pub async fn open_local_tunnel(
         &self,
@@ -789,8 +975,17 @@ impl SessionManager {
             existing
         } else {
             let stream = connect_stream(&host.transport, &host.host, host.port).await?;
-            let config = Arc::new(client::Config::default());
-            let mut h = client::connect_stream(config, stream, ClientHandler).await?;
+            let config = default_ssh_config();
+            let (handler, fp_err) = self.make_handler(host);
+            let mut h = match client::connect_stream(config, stream, handler).await {
+                Ok(h) => h,
+                Err(e) => {
+                    if let Some(msg) = fp_err.lock().unwrap().take() {
+                        return Err(anyhow!(msg));
+                    }
+                    return Err(e.into());
+                }
+            };
             let auth_ok = match host.auth_type {
                 AuthType::Password => {
                     let pwd = secret.ok_or_else(|| anyhow!("SSH 隧道主机缺少密码"))?;

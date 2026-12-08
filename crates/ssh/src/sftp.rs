@@ -1,8 +1,16 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{anyhow, Result};
 use russh_sftp::client::SftpSession;
 use serde::Serialize;
 use tokio::fs::File as LocalFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferProgress {
+    pub transferred: u64,
+    pub total: u64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SftpFileEntry {
@@ -73,29 +81,80 @@ pub async fn list_dir(sftp: &SftpSession, path: &str) -> Result<SftpDirListing> 
     })
 }
 
-pub async fn upload_file(
+pub async fn upload_file<F>(
     sftp: &SftpSession,
     local_path: &str,
     remote_path: &str,
-) -> Result<u64> {
+    on_progress: F,
+) -> Result<u64>
+where
+    F: Fn(TransferProgress) + Send + Sync,
+{
     let mut local = LocalFile::open(local_path).await?;
+    let total = local.metadata().await.map(|m| m.len()).unwrap_or(0);
     let mut remote = sftp.create(remote_path).await?;
-    let bytes = tokio::io::copy(&mut local, &mut remote).await?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut transferred: u64 = 0;
+    let mut last_emit = Instant::now();
+    on_progress(TransferProgress { transferred: 0, total });
+
+    loop {
+        let n = local.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        remote.write_all(&buf[..n]).await?;
+        transferred += n as u64;
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            on_progress(TransferProgress { transferred, total });
+            last_emit = Instant::now();
+        }
+    }
     remote.flush().await?;
     remote.shutdown().await?;
-    Ok(bytes)
+    on_progress(TransferProgress { transferred, total });
+    Ok(transferred)
 }
 
-pub async fn download_file(
+pub async fn download_file<F>(
     sftp: &SftpSession,
     remote_path: &str,
     local_path: &str,
-) -> Result<u64> {
+    on_progress: F,
+) -> Result<u64>
+where
+    F: Fn(TransferProgress) + Send + Sync,
+{
+    let total = sftp
+        .metadata(remote_path)
+        .await
+        .ok()
+        .and_then(|m| m.size)
+        .unwrap_or(0);
     let mut remote = sftp.open(remote_path).await?;
     let mut local = LocalFile::create(local_path).await?;
-    let bytes = tokio::io::copy(&mut remote, &mut local).await?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut transferred: u64 = 0;
+    let mut last_emit = Instant::now();
+    on_progress(TransferProgress { transferred: 0, total });
+
+    loop {
+        let n = remote.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        local.write_all(&buf[..n]).await?;
+        transferred += n as u64;
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            on_progress(TransferProgress { transferred, total });
+            last_emit = Instant::now();
+        }
+    }
     local.flush().await?;
-    Ok(bytes)
+    on_progress(TransferProgress { transferred, total });
+    Ok(transferred)
 }
 
 pub async fn mkdir(sftp: &SftpSession, path: &str) -> Result<()> {

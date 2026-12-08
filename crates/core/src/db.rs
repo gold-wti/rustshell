@@ -74,12 +74,102 @@ impl Database {
                 updated_at    INTEGER NOT NULL,
                 deleted_at    INTEGER
             );
+            CREATE TABLE IF NOT EXISTS known_hosts (
+                host_port     TEXT PRIMARY KEY,
+                fingerprint   TEXT NOT NULL,
+                updated_at    INTEGER NOT NULL
+            );
             ",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
             vault,
         })
+    }
+
+    /// 无缝将旧版固定密钥加密的凭据重加密迁移到新的每机随机密钥
+    pub fn migrate_legacy_vault(&self, legacy_vault: &Vault) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        // 迁移 hosts.secret_enc
+        {
+            let mut stmt = conn.prepare("SELECT id, secret_enc FROM hosts WHERE secret_enc IS NOT NULL")?;
+            let rows: Vec<(String, Vec<u8>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            for (id, blob) in rows {
+                if self.vault.decrypt(&blob).is_err() {
+                    if let Ok(plain) = legacy_vault.decrypt(&blob) {
+                        let re_enc = self.vault.encrypt(&plain)?;
+                        conn.execute(
+                            "UPDATE hosts SET secret_enc = ?1 WHERE id = ?2",
+                            params![re_enc, id],
+                        )?;
+                    }
+                }
+            }
+        }
+        // 迁移 db_connections.password_enc
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, password_enc FROM db_connections WHERE password_enc IS NOT NULL",
+            )?;
+            let rows: Vec<(String, Vec<u8>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            for (id, blob) in rows {
+                if self.vault.decrypt(&blob).is_err() {
+                    if let Ok(plain) = legacy_vault.decrypt(&blob) {
+                        let re_enc = self.vault.encrypt(&plain)?;
+                        conn.execute(
+                            "UPDATE db_connections SET password_enc = ?1 WHERE id = ?2",
+                            params![re_enc, id],
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// TOFU 指纹校验：首次连接自动记录，已存在且一致返回 Ok(())，若指纹变更则返回错误拦截
+    pub fn verify_or_trust_host_key(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let key = format!("{host}:{port}");
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT fingerprint FROM known_hosts WHERE host_port = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok();
+
+        match existing {
+            Some(saved) if saved == fingerprint => Ok(()),
+            Some(saved) => Err(anyhow::anyhow!(
+                "SSH 服务器指纹已变更（存在中间人风险）！\n原指纹: {saved}\n新指纹: {fingerprint}\n如确认服务器已重装系统，请在左侧主机右键「重置已信任指纹」后重连。"
+            )),
+            None => {
+                conn.execute(
+                    "INSERT INTO known_hosts (host_port, fingerprint, updated_at) VALUES (?1, ?2, ?3)",
+                    params![key, fingerprint, now_ms()],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn clear_host_fingerprint(&self, host: &str, port: u16) -> Result<()> {
+        let key = format!("{host}:{port}");
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM known_hosts WHERE host_port = ?1", params![key])?;
+        Ok(())
     }
 
     pub fn list_hosts(&self) -> Result<Vec<HostConfig>> {

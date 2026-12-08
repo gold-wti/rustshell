@@ -109,6 +109,12 @@ export function SftpPanel({ sessionId }: Props) {
   const [entries, setEntries] = useState<SftpFileEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [transfer, setTransfer] = useState<{
+    label: string;
+    transferred: number;
+    total: number;
+    speedBps: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [subMenu, setSubMenu] = useState<"create" | "pack" | null>(null);
@@ -184,15 +190,26 @@ export function SftpPanel({ sessionId }: Props) {
     const filename = selected.split(/[/\\]/).pop();
     if (!filename) return;
     const remotePath = joinRemote(cwd, filename);
-    setStatusMsg(`正在上传 ${filename}...`);
+    const startTs = Date.now();
+    setStatusMsg(null);
     setError(null);
+    setTransfer({ label: `上传 ${filename}`, transferred: 0, total: 0, speedBps: 0 });
     try {
-      const bytes = await sftpUpload(sessionId, selected, remotePath);
+      const bytes = await sftpUpload(sessionId, selected, remotePath, (p) => {
+        const elapsed = Math.max((Date.now() - startTs) / 1000, 0.1);
+        setTransfer({
+          label: `上传 ${filename}`,
+          transferred: p.transferred,
+          total: p.total,
+          speedBps: p.transferred / elapsed,
+        });
+      });
+      setTransfer(null);
       setStatusMsg(`已上传 ${filename} (${formatSize(bytes)})`);
       await loadDir(cwd);
     } catch (err) {
+      setTransfer(null);
       setError(`上传失败: ${String(err)}`);
-      setStatusMsg(null);
     }
   };
 
@@ -200,14 +217,30 @@ export function SftpPanel({ sessionId }: Props) {
     if (!sessionId || entry.is_dir) return;
     const target = await save({ defaultPath: entry.name });
     if (!target) return;
-    setStatusMsg(`正在下载 ${entry.name}...`);
+    const startTs = Date.now();
+    setStatusMsg(null);
     setError(null);
+    setTransfer({
+      label: `下载 ${entry.name}`,
+      transferred: 0,
+      total: entry.size,
+      speedBps: 0,
+    });
     try {
-      const bytes = await sftpDownload(sessionId, entry.path, target);
+      const bytes = await sftpDownload(sessionId, entry.path, target, (p) => {
+        const elapsed = Math.max((Date.now() - startTs) / 1000, 0.1);
+        setTransfer({
+          label: `下载 ${entry.name}`,
+          transferred: p.transferred,
+          total: p.total || entry.size,
+          speedBps: p.transferred / elapsed,
+        });
+      });
+      setTransfer(null);
       setStatusMsg(`已下载 ${entry.name} (${formatSize(bytes)})`);
     } catch (err) {
+      setTransfer(null);
       setError(`下载失败: ${String(err)}`);
-      setStatusMsg(null);
     }
   };
 
@@ -424,6 +457,40 @@ export function SftpPanel({ sessionId }: Props) {
           <span>上传</span>
         </button>
       </div>
+
+      {/* 实时传输进度条 */}
+      {transfer && (
+        <div className="border-b border-zinc-800 bg-zinc-950/90 px-3 py-1.5 text-[11px]">
+          <div className="mb-1 flex items-center justify-between gap-2 text-sky-300">
+            <span className="truncate">{transfer.label}</span>
+            <span className="shrink-0 font-mono text-zinc-400">
+              {transfer.total > 0
+                ? `${Math.min(
+                    100,
+                    Math.round((transfer.transferred / transfer.total) * 100)
+                  )}% · ${formatSize(transfer.transferred)} / ${formatSize(
+                    transfer.total
+                  )}`
+                : formatSize(transfer.transferred)}
+              {transfer.speedBps > 0
+                ? ` · ${formatSize(Math.round(transfer.speedBps))}/s`
+                : ""}
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+            <div
+              className="h-full bg-sky-500 transition-all duration-150"
+              style={{
+                width: `${
+                  transfer.total > 0
+                    ? Math.min(100, (transfer.transferred / transfer.total) * 100)
+                    : 15
+                }%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* 状态提示 / 错误条 */}
       {(error || statusMsg) && (

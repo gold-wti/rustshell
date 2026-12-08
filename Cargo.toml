@@ -5,6 +5,7 @@ members = [
     "crates/transport",
     "crates/ssh",
     "crates/db",
+    "crates/mcp",
     "apps/desktop/src-tauri",
 ]
 

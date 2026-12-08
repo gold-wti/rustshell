@@ -9,6 +9,7 @@ import {
   PanelBottom,
   Plus,
   Server,
+  Sparkles,
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
@@ -24,6 +25,7 @@ import {
   listDbConnections,
   listGroups,
   listHosts,
+  mcpGetState,
   moveHostGroup,
   renameGroup,
   saveDbConnection,
@@ -40,6 +42,7 @@ import { CronPanel } from "./components/CronPanel";
 import { DbSidebar } from "./components/DbSidebar";
 import { DbConnModal } from "./components/DbConnModal";
 import { DbWorkspace } from "./components/DbWorkspace";
+import { McpModal } from "./components/McpModal";
 
 export default function App() {
   const {
@@ -74,15 +77,49 @@ export default function App() {
 
   const [dbModalOpen, setDbModalOpen] = useState(false);
   const [editingDb, setEditingDb] = useState<DbConnectionConfig | null>(null);
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [mcpRunning, setMcpRunning] = useState(false);
 
   const [sidebarMode, setSidebarMode] = useState<"hosts" | "monitor" | "db">(
     "hosts"
   );
+  const [sidebarWidth, setSidebarWidth] = useState(256);
+  const [bottomHeight, setBottomHeight] = useState(256);
   const [tabMenu, setTabMenu] = useState<{
     x: number;
     y: number;
     tabId: string;
   } | null>(null);
+
+  const startResizeSidebar = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    const onMove = (ev: MouseEvent) => {
+      setSidebarWidth(Math.min(440, Math.max(200, startW + (ev.clientX - startX))));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startResizeBottom = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = bottomHeight;
+    const onMove = (ev: MouseEvent) => {
+      setBottomHeight(Math.min(540, Math.max(150, startH - (ev.clientY - startY))));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   useEffect(() => {
     if (!tabMenu) return;
@@ -115,6 +152,9 @@ export default function App() {
 
   useEffect(() => {
     refreshData();
+    mcpGetState()
+      .then((s) => setMcpRunning(s.running))
+      .catch(() => {});
   }, [refreshData]);
 
   const activeTab = tabs.find((t) => t.tabId === activeTabId);
@@ -200,7 +240,10 @@ export default function App() {
   return (
     <div className="flex h-screen w-screen bg-zinc-950 text-zinc-100">
       {/* 左侧栏：主机 | 监控 | 数据库 */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/60">
+      <aside
+        style={{ width: sidebarWidth }}
+        className="flex shrink-0 flex-col bg-zinc-900/60"
+      >
         <div className="flex h-11 items-center justify-between border-b border-zinc-800 px-2">
           <div className="flex items-center gap-0.5 rounded-md bg-zinc-950/70 p-0.5 text-[11px]">
             <button
@@ -279,6 +322,12 @@ export default function App() {
         )}
       </aside>
 
+      {/* 左侧栏拖拽分隔线 */}
+      <div
+        onMouseDown={startResizeSidebar}
+        className="w-1 shrink-0 cursor-col-resize bg-zinc-800/80 transition-colors hover:bg-sky-500/70"
+      />
+
       {/* 右侧：主工作区（SSH / Docker 终端 / 数据库工作区） + 底部运维面板 */}
       <main className="flex min-w-0 flex-1 flex-col">
         {/* 顶部标签栏 */}
@@ -337,20 +386,40 @@ export default function App() {
             })}
           </div>
 
-          {!isDbTab && (
+          <div className="flex items-center gap-1.5">
             <button
-              onClick={toggleBottom}
-              title="展开/收起底部面板"
+              onClick={() => setMcpModalOpen(true)}
+              title="MCP Server 设置与权限管理"
               className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs ${
-                bottomOpen
-                  ? "bg-sky-500/15 text-sky-400"
-                  : "text-zinc-400 hover:bg-zinc-800"
+                mcpRunning
+                  ? "bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25"
+                  : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
               }`}
             >
-              <PanelBottom className="h-3.5 w-3.5" />
-              <span>工具栏</span>
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  mcpRunning ? "bg-emerald-400" : "bg-zinc-500"
+                }`}
+              />
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>MCP</span>
             </button>
-          )}
+
+            {!isDbTab && (
+              <button
+                onClick={toggleBottom}
+                title="展开/收起底部面板"
+                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs ${
+                  bottomOpen
+                    ? "bg-sky-500/15 text-sky-400"
+                    : "text-zinc-400 hover:bg-zinc-800"
+                }`}
+              >
+                <PanelBottom className="h-3.5 w-3.5" />
+                <span>工具栏</span>
+              </button>
+            )}
+          </div>
         </header>
 
         {/* 主工作区 */}
@@ -379,9 +448,17 @@ export default function App() {
           )}
         </div>
 
-        {/* 底部多功能面板（数据库 Tab 时自动让出全屏高度） */}
+        {/* 底部多功能面板（数据库 Tab 时自动让出全屏高度，支持顶部拖拽调高） */}
         {!isDbTab && bottomOpen && (
-          <section className="flex h-64 shrink-0 flex-col border-t border-zinc-800 bg-zinc-900/60">
+          <>
+            <div
+              onMouseDown={startResizeBottom}
+              className="h-1 shrink-0 cursor-row-resize bg-zinc-800/80 transition-colors hover:bg-sky-500/70"
+            />
+            <section
+              style={{ height: bottomHeight }}
+              className="flex shrink-0 flex-col bg-zinc-900/60"
+            >
             <div className="flex h-8 shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-900/80 px-2 text-xs">
               {(
                 [
@@ -431,6 +508,7 @@ export default function App() {
               />
             )}
           </section>
+          </>
         )}
       </main>
 
@@ -456,6 +534,13 @@ export default function App() {
             setEditingDb(null);
           }}
           onSubmit={handleSaveDbConn}
+        />
+      )}
+
+      {mcpModalOpen && (
+        <McpModal
+          onClose={() => setMcpModalOpen(false)}
+          onRunningChange={setMcpRunning}
         />
       )}
 

@@ -1,7 +1,17 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
+import { SearchAddon } from "@xterm/addon-search";
+import {
+  ChevronDown,
+  ChevronUp,
+  Clipboard,
+  Copy,
+  Eraser,
+  Search,
+  X,
+} from "lucide-react";
 import {
   connectSsh,
   disconnectSsh,
@@ -20,8 +30,14 @@ export function TerminalView({ tab, active }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   const updateTab = useAppStore((s) => s.updateTab);
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
 
   // 1. 初始化 xterm 实例（仅挂载一次，断开/重连保留历史滚屏内容）
   useEffect(() => {
@@ -41,9 +57,12 @@ export function TerminalView({ tab, active }: Props) {
     });
 
     const fit = new FitAddon();
+    const search = new SearchAddon();
     termRef.current = term;
     fitRef.current = fit;
+    searchRef.current = search;
     term.loadAddon(fit);
+    term.loadAddon(search);
     term.open(el);
 
     try {
@@ -56,6 +75,22 @@ export function TerminalView({ tab, active }: Props) {
 
     fit.fit();
     const encoder = new TextEncoder();
+
+    // 拦截 Cmd/Ctrl+F 打开搜索、有选区时 Cmd+C 复制
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== "keydown") return true;
+      const mod = ev.metaKey || ev.ctrlKey;
+      if (mod && ev.key.toLowerCase() === "f") {
+        setSearchOpen(true);
+        requestAnimationFrame(() => searchInputRef.current?.focus());
+        return false;
+      }
+      if (ev.metaKey && ev.key.toLowerCase() === "c" && term.hasSelection()) {
+        navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+        return false;
+      }
+      return true;
+    });
 
     const dataDisposable = term.onData((data) => {
       const sid = sessionIdRef.current;
@@ -84,6 +119,7 @@ export function TerminalView({ tab, active }: Props) {
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
+      searchRef.current = null;
     };
   }, [tab.tabId]);
 
@@ -172,10 +208,165 @@ export function TerminalView({ tab, active }: Props) {
     }
   }, [active]);
 
+  // 全局监听 Cmd/Ctrl+F（焦点不在 xterm 内部时也能呼出）
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setSearchOpen(true);
+        requestAnimationFrame(() => searchInputRef.current?.focus());
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [ctxMenu]);
+
+  const handleCopy = async () => {
+    const sel = termRef.current?.getSelection();
+    if (sel) {
+      await navigator.clipboard.writeText(sel).catch(() => {});
+    }
+  };
+
+  const handlePaste = async () => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        await writeSsh(sid, new TextEncoder().encode(text));
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   return (
     <div
-      ref={containerRef}
-      className={`h-full w-full p-2 ${active ? "block" : "hidden"}`}
-    />
+      className={`relative h-full w-full ${active ? "block" : "hidden"}`}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setCtxMenu({
+          x: Math.min(e.clientX, window.innerWidth - 156),
+          y: Math.min(e.clientY, window.innerHeight - 150),
+        });
+      }}
+    >
+      <div ref={containerRef} className="h-full w-full p-2" />
+
+      {/* ⌘F 终端搜索浮窗 */}
+      {searchOpen && (
+        <div className="absolute right-4 top-3 z-30 flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900/95 px-2 py-1 text-xs shadow-xl backdrop-blur-xs">
+          <Search className="h-3.5 w-3.5 text-zinc-400" />
+          <input
+            ref={searchInputRef}
+            value={searchQuery}
+            onChange={(e) => {
+              const v = e.target.value;
+              setSearchQuery(v);
+              if (v) searchRef.current?.findNext(v, { incremental: true });
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (!searchQuery) return;
+                if (e.shiftKey) searchRef.current?.findPrevious(searchQuery);
+                else searchRef.current?.findNext(searchQuery);
+              } else if (e.key === "Escape") {
+                setSearchOpen(false);
+                termRef.current?.focus();
+              }
+            }}
+            placeholder="搜索终端输出..."
+            className="w-44 bg-transparent px-1 py-0.5 text-zinc-100 outline-none"
+          />
+          <button
+            onClick={() => searchQuery && searchRef.current?.findPrevious(searchQuery)}
+            title="上一个 (Shift+Enter)"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={() => searchQuery && searchRef.current?.findNext(searchQuery)}
+            title="下一个 (Enter)"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={() => {
+              setSearchOpen(false);
+              termRef.current?.focus();
+            }}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* 终端右键菜单 */}
+      {ctxMenu && (
+        <div
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-36 rounded-lg border border-zinc-700 bg-zinc-900 py-1 text-xs text-zinc-200 shadow-2xl"
+        >
+          <button
+            disabled={!termRef.current?.hasSelection()}
+            onClick={() => {
+              setCtxMenu(null);
+              handleCopy();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white disabled:opacity-35"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            <span>复制</span>
+          </button>
+          <button
+            disabled={!sessionIdRef.current}
+            onClick={() => {
+              setCtxMenu(null);
+              handlePaste();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white disabled:opacity-35"
+          >
+            <Clipboard className="h-3.5 w-3.5" />
+            <span>粘贴</span>
+          </button>
+          <div className="my-1 border-t border-zinc-800" />
+          <button
+            onClick={() => {
+              setCtxMenu(null);
+              setSearchOpen(true);
+              requestAnimationFrame(() => searchInputRef.current?.focus());
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white"
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span>搜索 (⌘F)</span>
+          </button>
+          <button
+            onClick={() => {
+              setCtxMenu(null);
+              termRef.current?.clear();
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white"
+          >
+            <Eraser className="h-3.5 w-3.5" />
+            <span>清屏</span>
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

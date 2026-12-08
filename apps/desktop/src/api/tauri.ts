@@ -41,6 +41,13 @@ export async function deleteHost(id: string): Promise<void> {
   return invoke<void>("host_delete", { id });
 }
 
+export async function clearHostFingerprint(
+  host: string,
+  port: number
+): Promise<void> {
+  return invoke<void>("host_clear_fingerprint", { host, port });
+}
+
 export async function listGroups(): Promise<string[]> {
   return invoke<string[]>("group_list");
 }
@@ -129,20 +136,41 @@ export async function sftpListDir(
   return invoke<SftpDirListing>("sftp_list_dir", { sessionId, path });
 }
 
+export interface TransferProgress {
+  transferred: number;
+  total: number;
+}
+
 export async function sftpUpload(
   sessionId: string,
   localPath: string,
-  remotePath: string
+  remotePath: string,
+  onProgress?: (p: TransferProgress) => void
 ): Promise<number> {
-  return invoke<number>("sftp_upload", { sessionId, localPath, remotePath });
+  const channel = new Channel<TransferProgress>();
+  channel.onmessage = (p) => onProgress?.(p);
+  return invoke<number>("sftp_upload", {
+    sessionId,
+    localPath,
+    remotePath,
+    onProgress: channel,
+  });
 }
 
 export async function sftpDownload(
   sessionId: string,
   remotePath: string,
-  localPath: string
+  localPath: string,
+  onProgress?: (p: TransferProgress) => void
 ): Promise<number> {
-  return invoke<number>("sftp_download", { sessionId, remotePath, localPath });
+  const channel = new Channel<TransferProgress>();
+  channel.onmessage = (p) => onProgress?.(p);
+  return invoke<number>("sftp_download", {
+    sessionId,
+    remotePath,
+    localPath,
+    onProgress: channel,
+  });
 }
 
 export async function sftpMkdir(sessionId: string, path: string): Promise<void> {
@@ -500,4 +528,62 @@ export async function dbExecuteSql(
   sql: string
 ): Promise<QueryResult> {
   return invoke<QueryResult>("db_execute_sql", { dbSessionId, database, sql });
+}
+
+export interface McpPermissions {
+  read_hosts_monitor: boolean;
+  ssh_exec: boolean;
+  sftp_read: boolean;
+  sftp_write: boolean;
+  ops_read: boolean;
+  ops_write: boolean;
+  db_read: boolean;
+  db_write: boolean;
+}
+
+export interface McpConfig {
+  enabled: boolean;
+  port: number;
+  token: string;
+  permissions: McpPermissions;
+}
+
+export interface McpAuditEntry {
+  id: string;
+  timestamp_ms: number;
+  tool: string;
+  target: string;
+  status: "ok" | "denied" | "error";
+  detail: string;
+  elapsed_ms: number;
+}
+
+export interface McpStateSnapshot {
+  running: boolean;
+  bound_port?: number | null;
+  endpoint: string;
+  config: McpConfig;
+  audit_logs: McpAuditEntry[];
+}
+
+export async function mcpGetState(): Promise<McpStateSnapshot> {
+  return invoke<McpStateSnapshot>("mcp_get_state");
+}
+
+export async function mcpUpdateConfig(
+  config: McpConfig
+): Promise<McpStateSnapshot> {
+  return invoke<McpStateSnapshot>("mcp_update_config", { config });
+}
+
+export async function mcpStart(): Promise<McpStateSnapshot> {
+  return invoke<McpStateSnapshot>("mcp_start");
+}
+
+export async function mcpStop(): Promise<McpStateSnapshot> {
+  return invoke<McpStateSnapshot>("mcp_stop");
+}
+
+export async function mcpClearLogs(): Promise<McpStateSnapshot> {
+  return invoke<McpStateSnapshot>("mcp_clear_logs");
 }
