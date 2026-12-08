@@ -1,0 +1,629 @@
+use std::sync::Arc;
+
+use finalshell_core::{
+    crypto::Vault, Database, DbConnectionConfig, DbConnectionInput, HostConfig, HostInput,
+};
+use finalshell_db::{ColumnSchema, DbManager, QueryResult, TableInfo};
+use finalshell_ssh::{
+    CrontabResult, DockerListResult, ServerMetrics, SessionManager, SftpDirListing, SystemInfo,
+    SystemdListResult,
+};
+use tauri::{
+    ipc::{Channel, InvokeResponseBody},
+    Manager, State,
+};
+
+pub struct AppState {
+    pub db: Database,
+    pub sessions: Arc<SessionManager>,
+    pub db_manager: Arc<DbManager>,
+}
+
+#[tauri::command]
+fn host_list(state: State<'_, AppState>) -> Result<Vec<HostConfig>, String> {
+    state.db.list_hosts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn host_save(state: State<'_, AppState>, input: HostInput) -> Result<HostConfig, String> {
+    state.db.save_host(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn host_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_host(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn group_list(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state.db.list_groups().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn group_create(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.db.create_group(&name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn group_rename(
+    state: State<'_, AppState>,
+    old_name: String,
+    new_name: String,
+) -> Result<(), String> {
+    state
+        .db
+        .rename_group(&old_name, &new_name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn group_delete(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.db.delete_group(&name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn host_move_group(
+    state: State<'_, AppState>,
+    host_id: String,
+    group_name: String,
+) -> Result<(), String> {
+    state
+        .db
+        .move_host_group(&host_id, &group_name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ssh_connect(
+    state: State<'_, AppState>,
+    host_id: String,
+    cols: u32,
+    rows: u32,
+    on_data: Channel<InvokeResponseBody>,
+) -> Result<String, String> {
+    let (host, secret) = state
+        .db
+        .get_host_with_secret(&host_id)
+        .map_err(|e| e.to_string())?;
+
+    state
+        .sessions
+        .connect_pty(&host, secret, cols, rows, move |chunk| {
+            let _ = on_data.send(InvokeResponseBody::Raw(chunk));
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ssh_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    state
+        .sessions
+        .write(&session_id, data)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ssh_resize(
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    state
+        .sessions
+        .resize(&session_id, cols, rows)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ssh_disconnect(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state
+        .sessions
+        .disconnect(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_list_dir(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<SftpDirListing, String> {
+    state
+        .sessions
+        .sftp_list_dir(&session_id, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_upload(
+    state: State<'_, AppState>,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+) -> Result<u64, String> {
+    state
+        .sessions
+        .sftp_upload(&session_id, &local_path, &remote_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_download(
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+) -> Result<u64, String> {
+    state
+        .sessions
+        .sftp_download(&session_id, &remote_path, &local_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_mkdir(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .sftp_mkdir(&session_id, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_delete(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    state
+        .sessions
+        .sftp_delete(&session_id, &path, is_dir)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_rename(
+    state: State<'_, AppState>,
+    session_id: String,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .sftp_rename(&session_id, &old_path, &new_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_create_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .sftp_create_file(&session_id, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_read_text(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<String, String> {
+    state
+        .sessions
+        .sftp_read_text(&session_id, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_write_text(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .sftp_write_text(&session_id, &path, &content)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_chmod(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    mode: String,
+    recursive: bool,
+) -> Result<(), String> {
+    state
+        .sessions
+        .sftp_chmod(&session_id, &path, &mode, recursive)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_fast_delete(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .sftp_fast_delete(&session_id, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_pack_upload(
+    state: State<'_, AppState>,
+    session_id: String,
+    local_path: String,
+    remote_dir: String,
+) -> Result<u64, String> {
+    state
+        .sessions
+        .sftp_pack_upload(&session_id, &local_path, &remote_dir)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_pack_download(
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+    local_dir: String,
+) -> Result<u64, String> {
+    state
+        .sessions
+        .sftp_pack_download(&session_id, &remote_path, &local_dir)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn monitor_sample(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<ServerMetrics, String> {
+    state
+        .sessions
+        .sample_metrics(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn monitor_system_info(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<SystemInfo, String> {
+    state
+        .sessions
+        .system_info(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ops_docker_list(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<DockerListResult, String> {
+    state
+        .sessions
+        .ops_docker_list(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ops_docker_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    container_id: String,
+    action: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .ops_docker_action(&session_id, &container_id, &action)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ops_docker_exec_tab(
+    state: State<'_, AppState>,
+    parent_session_id: String,
+    container_id: String,
+    cols: u32,
+    rows: u32,
+    on_data: Channel<InvokeResponseBody>,
+) -> Result<String, String> {
+    state
+        .sessions
+        .open_container_pty(&parent_session_id, &container_id, cols, rows, move |chunk| {
+            let _ = on_data.send(InvokeResponseBody::Raw(chunk));
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ops_systemd_list(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<SystemdListResult, String> {
+    state
+        .sessions
+        .ops_systemd_list(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ops_systemd_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    unit: String,
+    action: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .ops_systemd_action(&session_id, &unit, &action)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ops_log_stream_start(
+    state: State<'_, AppState>,
+    session_id: String,
+    kind: String,
+    target: String,
+    on_chunk: Channel<String>,
+) -> Result<String, String> {
+    state
+        .sessions
+        .start_log_stream(&session_id, &kind, &target, move |chunk| {
+            let _ = on_chunk.send(chunk);
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ops_log_stream_stop(state: State<'_, AppState>, stream_id: String) -> Result<(), String> {
+    state.sessions.stop_log_stream(&stream_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn ops_cron_list(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<CrontabResult, String> {
+    state
+        .sessions
+        .ops_cron_list(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ops_cron_save(
+    state: State<'_, AppState>,
+    session_id: String,
+    content: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .ops_cron_save(&session_id, &content)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn db_conn_list(state: State<'_, AppState>) -> Result<Vec<DbConnectionConfig>, String> {
+    state.db.list_db_connections().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn db_conn_save(
+    state: State<'_, AppState>,
+    input: DbConnectionInput,
+) -> Result<DbConnectionConfig, String> {
+    state.db.save_db_connection(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn db_conn_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_db_connection(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn db_connect(state: State<'_, AppState>, conn_id: String) -> Result<String, String> {
+    let (cfg, password) = state
+        .db
+        .get_db_connection_with_secret(&conn_id)
+        .map_err(|e| e.to_string())?;
+
+    // 如绑定了 SSH 主机，自动拉起（或复用）SSH 本地端口转发隧道
+    let tunnel = if let Some(ssh_host_id) = cfg.ssh_host_id.as_deref() {
+        let (ssh_host, ssh_secret) = state
+            .db
+            .get_host_with_secret(ssh_host_id)
+            .map_err(|e| format!("读取 SSH 隧道主机失败: {e}"))?;
+        let t = state
+            .sessions
+            .open_local_tunnel(&ssh_host, ssh_secret, &cfg.host, cfg.port)
+            .await
+            .map_err(|e| format!("建立 SSH 隧道失败: {e}"))?;
+        Some(t)
+    } else {
+        None
+    };
+
+    state
+        .db_manager
+        .connect(&cfg, password, tunnel)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn db_disconnect(state: State<'_, AppState>, db_session_id: String) -> Result<(), String> {
+    state.db_manager.disconnect(&db_session_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn db_list_databases(
+    state: State<'_, AppState>,
+    db_session_id: String,
+) -> Result<Vec<String>, String> {
+    state
+        .db_manager
+        .list_databases(&db_session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn db_list_tables(
+    state: State<'_, AppState>,
+    db_session_id: String,
+    database: String,
+) -> Result<Vec<TableInfo>, String> {
+    state
+        .db_manager
+        .list_tables(&db_session_id, &database)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn db_table_schema(
+    state: State<'_, AppState>,
+    db_session_id: String,
+    database: String,
+    table: String,
+) -> Result<Vec<ColumnSchema>, String> {
+    state
+        .db_manager
+        .table_schema(&db_session_id, &database, &table)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn db_execute_sql(
+    state: State<'_, AppState>,
+    db_session_id: String,
+    database: Option<String>,
+    sql: String,
+) -> Result<QueryResult, String> {
+    state
+        .db_manager
+        .execute_sql(&db_session_id, database.as_deref(), &sql)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            let db_path = data_dir.join("rustshell.db");
+            // MVP 使用固定本地盐值派生密钥；后续接入主密码解锁与系统 Keyring
+            let vault = Vault::from_passphrase("rustshell-local-mvp-key", b"rustshell-salt-v1")
+                .map_err(|e| e.to_string())?;
+            let db = Database::open(&db_path, vault).map_err(|e| e.to_string())?;
+
+            app.manage(AppState {
+                db,
+                sessions: Arc::new(SessionManager::new()),
+                db_manager: Arc::new(DbManager::new()),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            host_list,
+            host_save,
+            host_delete,
+            group_list,
+            group_create,
+            group_rename,
+            group_delete,
+            host_move_group,
+            ssh_connect,
+            ssh_write,
+            ssh_resize,
+            ssh_disconnect,
+            sftp_list_dir,
+            sftp_upload,
+            sftp_download,
+            sftp_mkdir,
+            sftp_delete,
+            sftp_rename,
+            sftp_create_file,
+            sftp_read_text,
+            sftp_write_text,
+            sftp_chmod,
+            sftp_fast_delete,
+            sftp_pack_upload,
+            sftp_pack_download,
+            monitor_sample,
+            monitor_system_info,
+            ops_docker_list,
+            ops_docker_action,
+            ops_docker_exec_tab,
+            ops_systemd_list,
+            ops_systemd_action,
+            ops_log_stream_start,
+            ops_log_stream_stop,
+            ops_cron_list,
+            ops_cron_save,
+            db_conn_list,
+            db_conn_save,
+            db_conn_delete,
+            db_connect,
+            db_disconnect,
+            db_list_databases,
+            db_list_tables,
+            db_table_schema,
+            db_execute_sql,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

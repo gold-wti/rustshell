@@ -1,0 +1,15 @@
+[package]
+name = "finalshell-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+rusqlite.workspace = true
+aes-gcm.workspace = true
+argon2.workspace = true
+rand.workspace = true

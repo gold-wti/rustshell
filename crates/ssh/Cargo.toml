@@ -1,0 +1,18 @@
+[package]
+name = "finalshell-ssh"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+dashmap.workspace = true
+serde.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+tar = "0.4"
+flate2 = "1"
+finalshell-core = { path = "../core" }
+finalshell-transport = { path = "../transport" }

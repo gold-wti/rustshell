@@ -1,0 +1,860 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{anyhow, Result};
+use dashmap::DashMap;
+use finalshell_core::{AuthType, HostConfig};
+use finalshell_transport::connect_stream;
+use russh::client;
+use russh_sftp::client::SftpSession;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, Mutex, OnceCell};
+use uuid::Uuid;
+
+use crate::monitor::{
+    self, MonitorState, ServerMetrics, SystemInfo, COLLECT_METRICS_CMD, COLLECT_SYSINFO_CMD,
+};
+use crate::ops::{self, CrontabResult, DockerListResult, SystemdListResult};
+use crate::sftp::{self, SftpDirListing};
+
+pub type SessionId = String;
+
+/// 本地随机端口到远程内网目标地址的 SSH 转发隧道（Drop 时自动停止监听）
+pub struct LocalTunnel {
+    pub local_port: u16,
+    _shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for LocalTunnel {
+    fn drop(&mut self) {
+        if let Some(tx) = self._shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// 客户端 SSH 回调（MVP 默认接受公钥，后续可接入 known_hosts 校验弹窗）
+pub struct ClientHandler;
+
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::PublicKey,
+    ) -> std::result::Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+pub enum PtyCommand {
+    Write(Vec<u8>),
+    Resize { cols: u32, rows: u32 },
+    Close,
+}
+
+pub struct SshSessionHandle {
+    pub id: SessionId,
+    pub host_id: String,
+    pub pty_tx: mpsc::Sender<PtyCommand>,
+    /// 保留底层 Handle，供同一连接复用的 SFTP / Exec 监控通道使用
+    pub handle: Arc<client::Handle<ClientHandler>>,
+    /// 懒加载并复用的 SFTP 子系统会话
+    sftp: OnceCell<Arc<SftpSession>>,
+    /// 监控差值计算状态（CPU / 网卡速率）
+    monitor_state: Mutex<MonitorState>,
+}
+
+impl SshSessionHandle {
+    pub async fn get_or_open_sftp(&self) -> Result<Arc<SftpSession>> {
+        let sftp = self
+            .sftp
+            .get_or_try_init(|| async {
+                let channel = self.handle.channel_open_session().await?;
+                channel.request_subsystem(true, "sftp").await?;
+                let session = SftpSession::new(channel.into_stream()).await?;
+                Ok::<Arc<SftpSession>, anyhow::Error>(Arc::new(session))
+            })
+            .await?;
+        Ok(Arc::clone(sftp))
+    }
+
+    /// 复用当前 SSH 连接执行一次轻量命令并返回 stdout
+    pub async fn exec_command(&self, cmd: &str) -> Result<String> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, cmd).await?;
+        let mut out = Vec::new();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// 执行命令并校验退出码，失败时返回 stderr 信息
+    pub async fn exec_checked(&self, cmd: &str) -> Result<String> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, cmd).await?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_status: Option<u32> = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                russh::ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        if let Some(code) = exit_status {
+            if code != 0 {
+                let err = String::from_utf8_lossy(&stderr).trim().to_string();
+                return Err(anyhow!(if err.is_empty() {
+                    format!("command exited with status {code}")
+                } else {
+                    err
+                }));
+            }
+        }
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+}
+
+#[derive(Default)]
+pub struct SessionManager {
+    sessions: DashMap<SessionId, Arc<SshSessionHandle>>,
+    /// 活跃的实时日志流停止信号，避免关闭弹窗后远端残留进程
+    log_streams: DashMap<String, mpsc::Sender<()>>,
+}
+
+impl SessionManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 建立 SSH 连接并打开 PTY 终端，终端输出通过回调实时推送给前端 Channel
+    pub async fn connect_pty<F>(
+        &self,
+        host: &HostConfig,
+        secret: Option<String>,
+        cols: u32,
+        rows: u32,
+        on_output: F,
+    ) -> Result<SessionId>
+    where
+        F: Fn(Vec<u8>) + Send + Sync + 'static,
+    {
+        let stream = connect_stream(&host.transport, &host.host, host.port).await?;
+        let config = Arc::new(client::Config::default());
+        let mut handle = client::connect_stream(config, stream, ClientHandler).await?;
+
+        let auth_ok = match host.auth_type {
+            AuthType::Password => {
+                let pwd = secret.ok_or_else(|| anyhow!("missing password"))?;
+                handle
+                    .authenticate_password(&host.username, pwd)
+                    .await?
+                    .success()
+            }
+            AuthType::Key => {
+                let key_path = host
+                    .key_path
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("missing private key path"))?;
+                let key = russh::keys::load_secret_key(key_path, secret.as_deref())?;
+                handle
+                    .authenticate_publickey(
+                        &host.username,
+                        russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
+                    )
+                    .await?
+                    .success()
+            }
+        };
+
+        if !auth_ok {
+            return Err(anyhow!("SSH authentication failed for {}", host.username));
+        }
+
+        let mut channel = handle.channel_open_session().await?;
+        channel
+            .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
+            .await?;
+        channel.request_shell(false).await?;
+
+        let (pty_tx, mut pty_rx) = mpsc::channel::<PtyCommand>(256);
+        let session_id = Uuid::new_v4().to_string();
+        let handle_arc = Arc::new(handle);
+
+        // 独立异步任务负责双向转发 PTY 数据
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(cmd) = pty_rx.recv() => {
+                        match cmd {
+                            PtyCommand::Write(data) => {
+                                if channel.data(&data[..]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            PtyCommand::Resize { cols, rows } => {
+                                let _ = channel.window_change(cols, rows, 0, 0).await;
+                            }
+                            PtyCommand::Close => {
+                                let _ = channel.eof().await;
+                                break;
+                            }
+                        }
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(russh::ChannelMsg::Data { data }) => {
+                                on_output(data.to_vec());
+                            }
+                            Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                                on_output(data.to_vec());
+                            }
+                            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let session = Arc::new(SshSessionHandle {
+            id: session_id.clone(),
+            host_id: host.id.clone(),
+            pty_tx,
+            handle: handle_arc,
+            sftp: OnceCell::new(),
+            monitor_state: Mutex::new(MonitorState::default()),
+        });
+        self.sessions.insert(session_id.clone(), session);
+        Ok(session_id)
+    }
+
+    pub async fn write(&self, session_id: &str, data: Vec<u8>) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
+        session.pty_tx.send(PtyCommand::Write(data)).await?;
+        Ok(())
+    }
+
+    pub async fn resize(&self, session_id: &str, cols: u32, rows: u32) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?;
+        session
+            .pty_tx
+            .send(PtyCommand::Resize { cols, rows })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn disconnect(&self, session_id: &str) -> Result<()> {
+        if let Some((_, session)) = self.sessions.remove(session_id) {
+            let _ = session.pty_tx.send(PtyCommand::Close).await;
+            if let Some(sftp) = session.sftp.get() {
+                let _ = sftp.close().await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_sftp(&self, session_id: &str) -> Result<Arc<SftpSession>> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        session.get_or_open_sftp().await
+    }
+
+    pub async fn sftp_list_dir(&self, session_id: &str, path: &str) -> Result<SftpDirListing> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::list_dir(&sftp, path).await
+    }
+
+    pub async fn sftp_upload(
+        &self,
+        session_id: &str,
+        local_path: &str,
+        remote_path: &str,
+    ) -> Result<u64> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::upload_file(&sftp, local_path, remote_path).await
+    }
+
+    pub async fn sftp_download(
+        &self,
+        session_id: &str,
+        remote_path: &str,
+        local_path: &str,
+    ) -> Result<u64> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::download_file(&sftp, remote_path, local_path).await
+    }
+
+    pub async fn sftp_mkdir(&self, session_id: &str, path: &str) -> Result<()> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::mkdir(&sftp, path).await
+    }
+
+    pub async fn sftp_delete(&self, session_id: &str, path: &str, is_dir: bool) -> Result<()> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::delete_entry(&sftp, path, is_dir).await
+    }
+
+    pub async fn sftp_rename(
+        &self,
+        session_id: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<()> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::rename_entry(&sftp, old_path, new_path).await
+    }
+
+    pub async fn sftp_create_file(&self, session_id: &str, path: &str) -> Result<()> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::create_empty_file(&sftp, path).await
+    }
+
+    pub async fn sftp_read_text(&self, session_id: &str, path: &str) -> Result<String> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::read_text_file(&sftp, path).await
+    }
+
+    pub async fn sftp_write_text(
+        &self,
+        session_id: &str,
+        path: &str,
+        content: &str,
+    ) -> Result<()> {
+        let sftp = self.get_sftp(session_id).await?;
+        sftp::write_text_file(&sftp, path, content).await
+    }
+
+    pub async fn sftp_chmod(
+        &self,
+        session_id: &str,
+        path: &str,
+        mode: &str,
+        recursive: bool,
+    ) -> Result<()> {
+        if !mode.chars().all(|c| matches!(c, '0'..='7')) || mode.is_empty() || mode.len() > 4 {
+            return Err(anyhow!("无效的权限数值: {mode}"));
+        }
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let flag = if recursive { "-R " } else { "" };
+        let cmd = format!("chmod {flag}{mode} {}", sftp::shell_quote(path));
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn sftp_fast_delete(&self, session_id: &str, path: &str) -> Result<()> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "/" || trimmed == "/*" {
+            return Err(anyhow!("出于安全保护，禁止删除根目录"));
+        }
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = format!("rm -rf -- {}", sftp::shell_quote(trimmed));
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    /// 打包上传：本地目录/文件流式 tar.gz 压缩并通过 SSH exec 管道直接在远端解压
+    pub async fn sftp_pack_upload(
+        &self,
+        session_id: &str,
+        local_path: &str,
+        remote_dir: &str,
+    ) -> Result<u64> {
+        let local = std::path::PathBuf::from(local_path);
+        let archive_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let name = local
+                .file_name()
+                .ok_or_else(|| anyhow!("invalid local path"))?
+                .to_os_string();
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            if local.is_dir() {
+                builder.append_dir_all(&name, &local)?;
+            } else {
+                builder.append_path_with_name(&local, &name)?;
+            }
+            let encoder = builder.into_inner()?;
+            Ok(encoder.finish()?)
+        })
+        .await??;
+
+        let total = archive_bytes.len() as u64;
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+
+        let cmd = format!("tar -xzf - -C {}", sftp::shell_quote(remote_dir));
+        let mut channel = session.handle.channel_open_session().await?;
+        channel.exec(true, cmd).await?;
+
+        for chunk in archive_bytes.chunks(32 * 1024) {
+            channel.data(chunk).await?;
+        }
+        channel.eof().await?;
+
+        let mut stderr = Vec::new();
+        let mut exit_status: Option<u32> = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        if let Some(code) = exit_status {
+            if code != 0 {
+                let err = String::from_utf8_lossy(&stderr).trim().to_string();
+                return Err(anyhow!("远端解压失败 (code {code}): {err}"));
+            }
+        }
+        Ok(total)
+    }
+
+    /// 打包下载：远端 tar.gz 压缩流式传回本地并自动解压到目标目录
+    pub async fn sftp_pack_download(
+        &self,
+        session_id: &str,
+        remote_path: &str,
+        local_dir: &str,
+    ) -> Result<u64> {
+        let trimmed = remote_path.trim_end_matches('/');
+        let (parent, name) = match trimmed.rsplit_once('/') {
+            Some(("", n)) => ("/", n),
+            Some((p, n)) => (p, n),
+            None => (".", trimmed),
+        };
+        if name.is_empty() {
+            return Err(anyhow!("无法打包下载根目录"));
+        }
+
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+
+        let cmd = format!(
+            "tar -czf - -C {} {}",
+            sftp::shell_quote(parent),
+            sftp::shell_quote(name)
+        );
+        let mut channel = session.handle.channel_open_session().await?;
+        channel.exec(true, cmd).await?;
+
+        let mut archive_bytes = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_status: Option<u32> = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => archive_bytes.extend_from_slice(&data),
+                russh::ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        if let Some(code) = exit_status {
+            if code != 0 {
+                let err = String::from_utf8_lossy(&stderr).trim().to_string();
+                return Err(anyhow!("远端打包失败 (code {code}): {err}"));
+            }
+        }
+
+        let total = archive_bytes.len() as u64;
+        let dest = std::path::PathBuf::from(local_dir);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
+            let mut archive = tar::Archive::new(decoder);
+            archive.unpack(&dest)?;
+            Ok(())
+        })
+        .await??;
+
+        Ok(total)
+    }
+
+    pub async fn sample_metrics(&self, session_id: &str) -> Result<ServerMetrics> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let start = Instant::now();
+        let raw = session.exec_command(COLLECT_METRICS_CMD).await?;
+        let rtt_ms = start.elapsed().as_millis() as u64;
+        let mut state = session.monitor_state.lock().await;
+        Ok(state.parse_metrics(&raw, rtt_ms))
+    }
+
+    pub async fn system_info(&self, session_id: &str) -> Result<SystemInfo> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_command(COLLECT_SYSINFO_CMD).await?;
+        Ok(monitor::parse_system_info(&raw))
+    }
+
+    pub async fn ops_docker_list(&self, session_id: &str) -> Result<DockerListResult> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_checked(ops::DOCKER_LIST_CMD).await?;
+        Ok(ops::parse_docker_list(&raw))
+    }
+
+    pub async fn ops_docker_action(
+        &self,
+        session_id: &str,
+        container_id: &str,
+        action: &str,
+    ) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = ops::build_docker_action_cmd(container_id, action)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn ops_systemd_list(&self, session_id: &str) -> Result<SystemdListResult> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_checked(ops::SYSTEMD_LIST_CMD).await?;
+        Ok(ops::parse_systemd_list(&raw))
+    }
+
+    pub async fn ops_systemd_action(
+        &self,
+        session_id: &str,
+        unit: &str,
+        action: &str,
+    ) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = ops::build_systemd_action_cmd(unit, action)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    /// 复用父 SSH 连接新开一个容器交互式 PTY 终端，返回新的 SessionId
+    pub async fn open_container_pty<F>(
+        &self,
+        parent_session_id: &str,
+        container_id: &str,
+        cols: u32,
+        rows: u32,
+        on_output: F,
+    ) -> Result<SessionId>
+    where
+        F: Fn(Vec<u8>) + Send + Sync + 'static,
+    {
+        let parent = self
+            .sessions
+            .get(parent_session_id)
+            .ok_or_else(|| anyhow!("parent session not found: {parent_session_id}"))?
+            .clone();
+        let cmd = ops::build_docker_exec_cmd(container_id)?;
+        let mut channel = parent.handle.channel_open_session().await?;
+        channel
+            .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
+            .await?;
+        channel.exec(true, cmd).await?;
+
+        let (pty_tx, mut pty_rx) = mpsc::channel::<PtyCommand>(256);
+        let session_id = Uuid::new_v4().to_string();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(cmd) = pty_rx.recv() => {
+                        match cmd {
+                            PtyCommand::Write(data) => {
+                                if channel.data(&data[..]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            PtyCommand::Resize { cols, rows } => {
+                                let _ = channel.window_change(cols, rows, 0, 0).await;
+                            }
+                            PtyCommand::Close => {
+                                let _ = channel.eof().await;
+                                let _ = channel.close().await;
+                                break;
+                            }
+                        }
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(russh::ChannelMsg::Data { data }) => {
+                                on_output(data.to_vec());
+                            }
+                            Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                                on_output(data.to_vec());
+                            }
+                            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let session = Arc::new(SshSessionHandle {
+            id: session_id.clone(),
+            host_id: parent.host_id.clone(),
+            pty_tx,
+            handle: Arc::clone(&parent.handle),
+            sftp: OnceCell::new(),
+            monitor_state: Mutex::new(MonitorState::default()),
+        });
+        self.sessions.insert(session_id.clone(), session);
+        Ok(session_id)
+    }
+
+    /// 启动带 PTY 的实时日志流（关闭时远端自动收到 SIGHUP 退出，避免僵尸进程）
+    pub async fn start_log_stream<F>(
+        &self,
+        session_id: &str,
+        kind: &str,
+        target: &str,
+        on_chunk: F,
+    ) -> Result<String>
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = ops::build_log_stream_cmd(kind, target)?;
+        let mut channel = session.handle.channel_open_session().await?;
+        channel
+            .request_pty(false, "dumb", 200, 40, 0, 0, &[])
+            .await?;
+        channel.exec(true, cmd).await?;
+
+        let stream_id = Uuid::new_v4().to_string();
+        let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
+        self.log_streams.insert(stream_id.clone(), stop_tx);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.recv() => {
+                        let _ = channel.eof().await;
+                        let _ = channel.close().await;
+                        break;
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(russh::ChannelMsg::Data { data }) => {
+                                on_chunk(String::from_utf8_lossy(&data).into_owned());
+                            }
+                            Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                                on_chunk(String::from_utf8_lossy(&data).into_owned());
+                            }
+                            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(stream_id)
+    }
+
+    pub async fn stop_log_stream(&self, stream_id: &str) {
+        if let Some((_, tx)) = self.log_streams.remove(stream_id) {
+            let _ = tx.send(()).await;
+        }
+    }
+
+    pub async fn ops_cron_list(&self, session_id: &str) -> Result<CrontabResult> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_command(ops::CRONTAB_LIST_CMD).await?;
+        Ok(ops::parse_crontab(&raw))
+    }
+
+    /// 通过 stdin 管道安全写入 `crontab -`，由系统自动校验语法
+    pub async fn ops_cron_save(&self, session_id: &str, content: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+
+        let normalized = if content.is_empty() || content.ends_with('\n') {
+            content.to_string()
+        } else {
+            format!("{content}\n")
+        };
+
+        let mut channel = session.handle.channel_open_session().await?;
+        channel.exec(true, "crontab -").await?;
+        for chunk in normalized.as_bytes().chunks(16 * 1024) {
+            channel.data(chunk).await?;
+        }
+        channel.eof().await?;
+
+        let mut stderr = Vec::new();
+        let mut exit_status: Option<u32> = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        if let Some(code) = exit_status {
+            if code != 0 {
+                let err = String::from_utf8_lossy(&stderr).trim().to_string();
+                return Err(anyhow!(if err.is_empty() {
+                    format!("crontab 保存失败 (code {code})")
+                } else {
+                    err
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    /// 打开本地随机端口 -> 远程 target_host:target_port 的 SSH 隧道（优先复用已连上的 SSH 会话）
+    pub async fn open_local_tunnel(
+        &self,
+        host: &HostConfig,
+        secret: Option<String>,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<LocalTunnel> {
+        let handle = if let Some(existing) = self
+            .sessions
+            .iter()
+            .find(|entry| entry.value().host_id == host.id)
+            .map(|entry| Arc::clone(&entry.value().handle))
+        {
+            existing
+        } else {
+            let stream = connect_stream(&host.transport, &host.host, host.port).await?;
+            let config = Arc::new(client::Config::default());
+            let mut h = client::connect_stream(config, stream, ClientHandler).await?;
+            let auth_ok = match host.auth_type {
+                AuthType::Password => {
+                    let pwd = secret.ok_or_else(|| anyhow!("SSH 隧道主机缺少密码"))?;
+                    h.authenticate_password(&host.username, pwd).await?.success()
+                }
+                AuthType::Key => {
+                    let key_path = host
+                        .key_path
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("SSH 隧道主机缺少私钥路径"))?;
+                    let key = russh::keys::load_secret_key(key_path, secret.as_deref())?;
+                    h.authenticate_publickey(
+                        &host.username,
+                        russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
+                    )
+                    .await?
+                    .success()
+                }
+            };
+            if !auth_ok {
+                return Err(anyhow!("SSH 隧道认证失败: {}", host.username));
+            }
+            Arc::new(h)
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let local_port = listener.local_addr()?.port();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let target_host = target_host.to_string();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut tcp_stream, peer_addr)) = accepted else {
+                            break;
+                        };
+                        let _ = tcp_stream.set_nodelay(true);
+                        let handle_clone = Arc::clone(&handle);
+                        let host_clone = target_host.clone();
+                        tokio::spawn(async move {
+                            let Ok(channel) = handle_clone
+                                .channel_open_direct_tcpip(
+                                    host_clone,
+                                    target_port as u32,
+                                    "127.0.0.1",
+                                    peer_addr.port() as u32,
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            let mut ch_stream = channel.into_stream();
+                            let _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut ch_stream).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(LocalTunnel {
+            local_port,
+            _shutdown_tx: Some(shutdown_tx),
+        })
+    }
+}
