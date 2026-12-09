@@ -49,28 +49,42 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
 
-      - name: Prepare Tauri build args
-        id: tauri_args
+      - name: Configure updater signing mode
+        id: updater_mode
         shell: bash
         env:
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
-          EXTRA_ARGS="${{ matrix.args }}"
           if [ "$HAS_SIGNING_KEY" != "true" ]; then
-            echo "TAURI_SIGNING_PRIVATE_KEY not configured, building installers without updater signatures."
-            echo '{"bundle":{"createUpdaterArtifacts":false}}' > apps/desktop/src-tauri/tauri.no-updater.json
-            EXTRA_ARGS="$EXTRA_ARGS --config tauri.no-updater.json"
+            echo "TAURI_SIGNING_PRIVATE_KEY not set; disabling updater artifacts for this build."
+            node -e '
+              const fs = require("fs");
+              const p = "apps/desktop/src-tauri/tauri.conf.json";
+              const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+              cfg.bundle.createUpdaterArtifacts = false;
+              fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
+            '
             echo "include_updater=false" >> "$GITHUB_OUTPUT"
           else
+            echo "TAURI_SIGNING_PRIVATE_KEY detected; building signed updater artifacts."
             echo "include_updater=true" >> "$GITHUB_OUTPUT"
           fi
-          echo "args=$EXTRA_ARGS" >> "$GITHUB_OUTPUT"
 
       - name: Build and release Tauri bundles
         uses: tauri-apps/tauri-action@v0
@@ -85,5 +99,5 @@ jobs:
           releaseBody: "本地全部功能永久免费！请下载对应平台安装包，或直接在应用内检查更新。"
           releaseDraft: true
           prerelease: false
-          includeUpdaterJson: ${{ steps.tauri_args.outputs.include_updater == 'true' }}
-          args: ${{ steps.tauri_args.outputs.args }}
+          includeUpdaterJson: ${{ steps.updater_mode.outputs.include_updater == 'true' }}
+          args: ${{ matrix.args }}
