@@ -42,6 +42,7 @@ import { CronPanel } from "./components/CronPanel";
 import { DbSidebar } from "./components/DbSidebar";
 import { DbConnModal } from "./components/DbConnModal";
 import { DbWorkspace } from "./components/DbWorkspace";
+import { DockerWorkspace } from "./components/DockerWorkspace";
 import { McpModal } from "./components/McpModal";
 
 export default function App() {
@@ -51,9 +52,11 @@ export default function App() {
     activeTabId,
     bottomOpen,
     bottomTab,
+    sftpJumpRequest,
     setHosts,
     openTab,
     openContainerTab,
+    openDockerWorkspaceTab,
     openDbTab,
     duplicateTab,
     disconnectTab,
@@ -65,6 +68,7 @@ export default function App() {
     setActiveTab,
     toggleBottom,
     setBottomTab,
+    jumpToSftpPath,
   } = useAppStore();
   const [groups, setGroups] = useState<string[]>(["默认分组"]);
   const [dbConns, setDbConns] = useState<DbConnectionConfig[]>([]);
@@ -158,11 +162,38 @@ export default function App() {
   }, [refreshData]);
 
   const activeTab = tabs.find((t) => t.tabId === activeTabId);
-  const isDbTab = activeTab?.kind === "db";
-  // 容器终端 Tab 复用宿主机连接提供监控 / SFTP / Docker / Systemd / Cron 能力
+  const isFullWorkspaceTab =
+    activeTab?.kind === "db" || activeTab?.kind === "docker-workspace";
+
+  // 根据主机 ID 解析当前存活的 SSH 会话 ID（宿主机重连后自动跟随新会话）
+  const resolveHostSessionId = (hostId?: string, fallback?: string) => {
+    if (hostId) {
+      const liveSsh = tabs.find(
+        (t) =>
+          t.kind === "ssh" &&
+          t.host?.id === hostId &&
+          t.status === "connected" &&
+          t.sessionId
+      );
+      if (liveSsh?.sessionId) return liveSsh.sessionId;
+      // 如果原 fallback 对应的 SSH 会话已关闭，不再复用已失效的 sessionId
+      const stillAlive = tabs.some(
+        (t) =>
+          t.kind === "ssh" &&
+          t.sessionId === fallback &&
+          t.status === "connected"
+      );
+      return stillAlive ? fallback : undefined;
+    }
+    return fallback;
+  };
+
+  // 容器终端 / Docker 工作台 Tab 复用宿主机连接提供监控 / SFTP / Docker / Systemd / Cron 能力
   const hostSessionId =
     activeTab && activeTab.kind !== "db"
-      ? activeTab.parentSessionId ?? activeTab.sessionId
+      ? activeTab.kind === "docker-workspace"
+        ? resolveHostSessionId(activeTab.host?.id, activeTab.parentSessionId)
+        : activeTab.parentSessionId ?? activeTab.sessionId
       : undefined;
 
   const prevHostSessionRef = useRef<string | undefined>(undefined);
@@ -356,16 +387,26 @@ export default function App() {
                 >
                   <span
                     className={`h-2 w-2 rounded-full ${
-                      tab.status === "connected"
+                      (tab.kind === "docker-workspace"
+                        ? resolveHostSessionId(
+                            tab.host?.id,
+                            tab.parentSessionId
+                          )
+                          ? "connected"
+                          : "closed"
+                        : tab.status) === "connected"
                         ? "bg-emerald-400"
                         : tab.status === "error"
                         ? "bg-red-400"
-                        : tab.status === "closed"
+                        : (tab.kind === "docker-workspace"
+                            ? "closed"
+                            : tab.status) === "closed"
                         ? "bg-zinc-500"
                         : "bg-amber-400"
                     }`}
                   />
-                  {tab.kind === "docker" && (
+                  {(tab.kind === "docker" ||
+                    tab.kind === "docker-workspace") && (
                     <Box className="h-3.5 w-3.5 text-sky-400" />
                   )}
                   {tab.kind === "db" && (
@@ -405,7 +446,7 @@ export default function App() {
               <span>MCP</span>
             </button>
 
-            {!isDbTab && (
+            {!isFullWorkspaceTab && (
               <button
                 onClick={toggleBottom}
                 title="展开/收起底部面板"
@@ -437,6 +478,32 @@ export default function App() {
                   tab={tab}
                   active={tab.tabId === activeTabId}
                 />
+              ) : tab.kind === "docker-workspace" ? (
+                (() => {
+                  const liveSid = resolveHostSessionId(
+                    tab.host?.id,
+                    tab.parentSessionId
+                  );
+                  return (
+                    <DockerWorkspace
+                      key={tab.tabId}
+                      tab={tab}
+                      active={tab.tabId === activeTabId}
+                      liveSessionId={liveSid}
+                      onEnterContainer={
+                        liveSid && tab.host
+                          ? (cid, cname) =>
+                              openContainerTab(tab.host!, liveSid, cid, cname)
+                          : undefined
+                      }
+                      onOpenSftp={
+                        tab.host
+                          ? (path) => jumpToSftpPath(tab.host!.id, path)
+                          : undefined
+                      }
+                    />
+                  );
+                })()
               ) : (
                 <TerminalView
                   key={tab.tabId}
@@ -448,8 +515,8 @@ export default function App() {
           )}
         </div>
 
-        {/* 底部多功能面板（数据库 Tab 时自动让出全屏高度，支持顶部拖拽调高） */}
-        {!isDbTab && bottomOpen && (
+        {/* 底部多功能面板（数据库 / Docker 工作台 Tab 时自动让出全屏高度，支持顶部拖拽调高） */}
+        {!isFullWorkspaceTab && bottomOpen && (
           <>
             <div
               onMouseDown={startResizeBottom}
@@ -487,7 +554,10 @@ export default function App() {
             </div>
 
             {bottomTab === "sftp" ? (
-              <SftpPanel sessionId={hostSessionId} />
+              <SftpPanel
+                sessionId={hostSessionId}
+                jumpRequest={sftpJumpRequest}
+              />
             ) : bottomTab === "cron" ? (
               <CronPanel sessionId={hostSessionId} />
             ) : (
@@ -503,6 +573,12 @@ export default function App() {
                           cid,
                           cname
                         )
+                    : undefined
+                }
+                onOpenDockerWorkspace={
+                  hostSessionId && activeTab?.host
+                    ? () =>
+                        openDockerWorkspaceTab(activeTab.host!, hostSessionId)
                     : undefined
                 }
               />
@@ -549,14 +625,19 @@ export default function App() {
         (() => {
           const targetTab = tabs.find((t) => t.tabId === tabMenu.tabId);
           if (!targetTab) return null;
+          const isDockerWs = targetTab.kind === "docker-workspace";
           const canConnect =
-            targetTab.status === "closed" || targetTab.status === "error";
+            !isDockerWs &&
+            (targetTab.status === "closed" || targetTab.status === "error");
           const canConnectAll = tabs.some(
-            (t) => t.status === "closed" || t.status === "error"
+            (t) =>
+              t.kind !== "docker-workspace" &&
+              (t.status === "closed" || t.status === "error")
           );
           const canDisconnect =
-            targetTab.status === "connected" ||
-            targetTab.status === "connecting";
+            !isDockerWs &&
+            (targetTab.status === "connected" ||
+              targetTab.status === "connecting");
           const canCloseOthers = tabs.length > 1;
           return (
             <div
@@ -565,11 +646,12 @@ export default function App() {
               className="fixed z-50 w-40 rounded-lg border border-zinc-700/90 bg-zinc-900 py-1 text-xs text-zinc-200 shadow-2xl"
             >
               <button
+                disabled={isDockerWs}
                 onClick={() => {
                   duplicateTab(targetTab.tabId);
                   setTabMenu(null);
                 }}
-                className="flex w-full items-center px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white"
+                className="flex w-full items-center px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-zinc-200"
               >
                 复制标签
               </button>

@@ -30,6 +30,8 @@ export function LogViewerModal({
 }: Props) {
   const [rawLogs, setRawLogs] = useState("");
   const [filter, setFilter] = useState("");
+  const [tail, setTail] = useState<number>(200);
+  const [timestamps, setTimestamps] = useState<boolean>(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [streaming, setStreaming] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -39,20 +41,27 @@ export function LogViewerModal({
 
   useEffect(() => {
     let cancelled = false;
+    setRawLogs("");
     setError(null);
     setStreaming(true);
 
-    opsLogStreamStart(sessionId, kind, target, (chunk) => {
-      if (cancelled) return;
-      // 去除终端回车控制符，保持日志整洁
-      const clean = chunk.replace(/\r/g, "");
-      setRawLogs((prev) => {
-        const next = prev + clean;
-        return next.length > MAX_LOG_CHARS
-          ? next.slice(next.length - MAX_LOG_CHARS)
-          : next;
-      });
-    })
+    opsLogStreamStart(
+      sessionId,
+      kind,
+      target,
+      (chunk) => {
+        if (cancelled) return;
+        // 去除终端回车控制符，保持日志整洁
+        const clean = chunk.replace(/\r/g, "");
+        setRawLogs((prev) => {
+          const next = prev + clean;
+          return next.length > MAX_LOG_CHARS
+            ? next.slice(next.length - MAX_LOG_CHARS)
+            : next;
+        });
+      },
+      { tail, timestamps }
+    )
       .then((sid) => {
         if (cancelled) {
           opsLogStreamStop(sid).catch(() => {});
@@ -75,7 +84,7 @@ export function LogViewerModal({
         opsLogStreamStop(sid).catch(() => {});
       }
     };
-  }, [sessionId, kind, target]);
+  }, [sessionId, kind, target, tail, timestamps]);
 
   const displayedLogs = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -133,6 +142,30 @@ export function LogViewerModal({
                 className="w-44 rounded border border-zinc-700 bg-zinc-950 py-1 pl-7 pr-2 text-xs text-zinc-200 outline-none focus:border-sky-500"
               />
             </div>
+
+            <select
+              value={tail}
+              onChange={(e) => setTail(Number(e.target.value))}
+              title="历史日志行数"
+              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 outline-none focus:border-sky-500"
+            >
+              <option value={200}>最近 200 行</option>
+              <option value={500}>最近 500 行</option>
+              <option value={1000}>最近 1000 行</option>
+            </select>
+
+            {kind === "docker" && (
+              <button
+                onClick={() => setTimestamps((v) => !v)}
+                className={`rounded px-2 py-1 ${
+                  timestamps
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                时间戳
+              </button>
+            )}
 
             <button
               onClick={() => setAutoScroll((v) => !v)}

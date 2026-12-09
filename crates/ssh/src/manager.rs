@@ -11,10 +11,14 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex, OnceCell};
 use uuid::Uuid;
 
+use crate::docker::{
+    self, DockerComposeListResult, DockerContainerStat, DockerImage, DockerListResult,
+    DockerNetwork, DockerOverview, DockerRunInput, DockerVolume,
+};
 use crate::monitor::{
     self, MonitorState, ServerMetrics, SystemInfo, COLLECT_METRICS_CMD, COLLECT_SYSINFO_CMD,
 };
-use crate::ops::{self, CrontabResult, DockerListResult, SystemdListResult};
+use crate::ops::{self, CrontabResult, SystemdListResult};
 use crate::sftp::{self, SftpDirListing, TransferProgress};
 
 pub type SessionId = String;
@@ -586,8 +590,8 @@ impl SessionManager {
             .get(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?
             .clone();
-        let raw = session.exec_checked(ops::DOCKER_LIST_CMD).await?;
-        Ok(ops::parse_docker_list(&raw))
+        let raw = session.exec_checked(docker::DOCKER_LIST_CMD).await?;
+        Ok(docker::parse_docker_list(&raw))
     }
 
     pub async fn ops_docker_action(
@@ -601,8 +605,269 @@ impl SessionManager {
             .get(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?
             .clone();
-        let cmd = ops::build_docker_action_cmd(container_id, action)?;
+        let cmd = docker::build_docker_action_cmd(container_id, action)?;
         session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_stats(&self, session_id: &str) -> Result<Vec<DockerContainerStat>> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_command(docker::DOCKER_STATS_CMD).await?;
+        Ok(docker::parse_docker_stats(&raw))
+    }
+
+    pub async fn docker_batch_action(
+        &self,
+        session_id: &str,
+        ids: &[String],
+        action: &str,
+        force: bool,
+        remove_volumes: bool,
+    ) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_batch_action_cmd(ids, action, force, remove_volumes)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_inspect(&self, session_id: &str, container_id: &str) -> Result<String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_inspect_cmd(container_id)?;
+        session.exec_checked(&cmd).await
+    }
+
+    pub async fn docker_run(&self, session_id: &str, input: &DockerRunInput) -> Result<String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_run_cmd(input)?;
+        session.exec_checked(&cmd).await
+    }
+
+    pub async fn docker_prune_containers(&self, session_id: &str) -> Result<String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        session.exec_checked(docker::DOCKER_CONTAINER_PRUNE_CMD).await
+    }
+
+    pub async fn docker_list_images(&self, session_id: &str) -> Result<Vec<DockerImage>> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_checked(docker::DOCKER_IMAGES_CMD).await?;
+        Ok(docker::parse_docker_images(&raw))
+    }
+
+    pub async fn docker_pull_image(&self, session_id: &str, image: &str) -> Result<String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_pull_cmd(image)?;
+        session.exec_checked(&cmd).await
+    }
+
+    pub async fn docker_remove_image(
+        &self,
+        session_id: &str,
+        image_id: &str,
+        force: bool,
+    ) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_rmi_cmd(image_id, force)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_prune_images(&self, session_id: &str) -> Result<String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        session.exec_checked(docker::DOCKER_IMAGE_PRUNE_CMD).await
+    }
+
+    pub async fn docker_list_compose(&self, session_id: &str) -> Result<DockerComposeListResult> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_checked(docker::DOCKER_COMPOSE_LIST_CMD).await?;
+        Ok(docker::parse_docker_compose_list(&raw))
+    }
+
+    pub async fn docker_compose_action(
+        &self,
+        session_id: &str,
+        config_file: &str,
+        action: &str,
+    ) -> Result<String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_compose_action_cmd(config_file, action)?;
+        session.exec_checked(&cmd).await
+    }
+
+    pub async fn docker_list_networks(&self, session_id: &str) -> Result<Vec<DockerNetwork>> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_checked(docker::DOCKER_NETWORKS_CMD).await?;
+        Ok(docker::parse_docker_networks(&raw))
+    }
+
+    pub async fn docker_create_network(
+        &self,
+        session_id: &str,
+        name: &str,
+        driver: &str,
+    ) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_network_create_cmd(name, driver)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_remove_network(&self, session_id: &str, id: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_network_rm_cmd(id)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_prune_networks(&self, session_id: &str) -> Result<String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        session.exec_checked(docker::DOCKER_NETWORK_PRUNE_CMD).await
+    }
+
+    pub async fn docker_list_volumes(&self, session_id: &str) -> Result<Vec<DockerVolume>> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_checked(docker::DOCKER_VOLUMES_CMD).await?;
+        Ok(docker::parse_docker_volumes(&raw))
+    }
+
+    pub async fn docker_create_volume(&self, session_id: &str, name: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_volume_create_cmd(name)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_remove_volume(&self, session_id: &str, name: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_volume_rm_cmd(name)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_prune_volumes(&self, session_id: &str) -> Result<String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        session.exec_checked(docker::DOCKER_VOLUME_PRUNE_CMD).await
+    }
+
+    pub async fn docker_overview(&self, session_id: &str) -> Result<DockerOverview> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let raw = session.exec_command(docker::DOCKER_OVERVIEW_CMD).await?;
+        Ok(docker::parse_docker_overview(&raw))
+    }
+
+    pub async fn docker_rename(
+        &self,
+        session_id: &str,
+        container_id: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_docker_rename_cmd(container_id, new_name)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_ensure_dir(&self, session_id: &str, path: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        let cmd = docker::build_ensure_dir_cmd(path)?;
+        session.exec_checked(&cmd).await?;
+        Ok(())
+    }
+
+    pub async fn docker_restart_daemon(&self, session_id: &str) -> Result<()> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+        session.exec_checked(docker::DOCKER_RESTART_DAEMON_CMD).await?;
         Ok(())
     }
 
@@ -715,6 +980,8 @@ impl SessionManager {
         session_id: &str,
         kind: &str,
         target: &str,
+        tail: Option<u32>,
+        timestamps: bool,
         on_chunk: F,
     ) -> Result<String>
     where
@@ -725,7 +992,7 @@ impl SessionManager {
             .get(session_id)
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?
             .clone();
-        let cmd = ops::build_log_stream_cmd(kind, target)?;
+        let cmd = ops::build_log_stream_cmd(kind, target, tail, timestamps)?;
         let mut channel = session.handle.channel_open_session().await?;
         channel
             .request_pty(false, "dumb", 200, 40, 0, 0, &[])

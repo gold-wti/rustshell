@@ -309,12 +309,84 @@ export interface DockerContainer {
   state: string;
   status: string;
   ports: string;
+  ip: string;
+  compose_project: string;
+  created: string;
+  networks: string;
 }
 
 export interface DockerListResult {
   available: boolean;
   message?: string | null;
   containers: DockerContainer[];
+}
+
+export interface DockerContainerStat {
+  id: string;
+  name: string;
+  cpu_perc: string;
+  mem_usage: string;
+  mem_perc: string;
+  net_io: string;
+  block_io: string;
+}
+
+export interface DockerImage {
+  id: string;
+  repository: string;
+  tag: string;
+  size: string;
+  created_since: string;
+}
+
+export interface DockerComposeProject {
+  name: string;
+  status: string;
+  config_files: string;
+}
+
+export interface DockerComposeListResult {
+  available: boolean;
+  message?: string | null;
+  projects: DockerComposeProject[];
+}
+
+export interface DockerNetwork {
+  id: string;
+  name: string;
+  driver: string;
+  scope: string;
+}
+
+export interface DockerVolume {
+  name: string;
+  driver: string;
+  mountpoint: string;
+}
+
+export interface DockerDfItem {
+  kind: string;
+  total_count: string;
+  active: string;
+  size: string;
+  reclaimable: string;
+}
+
+export interface DockerOverview {
+  version: string;
+  df: DockerDfItem[];
+}
+
+export interface DockerRunInput {
+  name: string;
+  image: string;
+  restart_policy: string;
+  ports: string[];
+  volumes: string[];
+  envs: string[];
+  network: string;
+  privileged?: boolean;
+  command?: string;
 }
 
 export interface SystemdUnit {
@@ -369,6 +441,182 @@ export async function opsDockerExecTab(
   });
 }
 
+export async function dockerStats(
+  sessionId: string
+): Promise<DockerContainerStat[]> {
+  return invoke<DockerContainerStat[]>("docker_stats", { sessionId });
+}
+
+export type DockerContainerAction =
+  | "start"
+  | "stop"
+  | "restart"
+  | "pause"
+  | "unpause"
+  | "kill"
+  | "rm";
+
+export async function dockerBatchAction(
+  sessionId: string,
+  ids: string[],
+  action: DockerContainerAction,
+  force = false,
+  removeVolumes = false
+): Promise<void> {
+  return invoke<void>("docker_batch_action", {
+    sessionId,
+    ids,
+    action,
+    force,
+    removeVolumes,
+  });
+}
+
+export async function dockerInspect(
+  sessionId: string,
+  containerId: string
+): Promise<string> {
+  return invoke<string>("docker_inspect", { sessionId, containerId });
+}
+
+export async function dockerRun(
+  sessionId: string,
+  input: DockerRunInput
+): Promise<string> {
+  return invoke<string>("docker_run", { sessionId, input });
+}
+
+export async function dockerPruneContainers(
+  sessionId: string
+): Promise<string> {
+  return invoke<string>("docker_prune_containers", { sessionId });
+}
+
+export async function dockerListImages(
+  sessionId: string
+): Promise<DockerImage[]> {
+  return invoke<DockerImage[]>("docker_list_images", { sessionId });
+}
+
+export async function dockerPullImage(
+  sessionId: string,
+  image: string
+): Promise<string> {
+  return invoke<string>("docker_pull_image", { sessionId, image });
+}
+
+export async function dockerRemoveImage(
+  sessionId: string,
+  imageId: string,
+  force = false
+): Promise<void> {
+  return invoke<void>("docker_remove_image", { sessionId, imageId, force });
+}
+
+export async function dockerPruneImages(sessionId: string): Promise<string> {
+  return invoke<string>("docker_prune_images", { sessionId });
+}
+
+export async function dockerListCompose(
+  sessionId: string
+): Promise<DockerComposeListResult> {
+  return invoke<DockerComposeListResult>("docker_list_compose", { sessionId });
+}
+
+export type DockerComposeAction =
+  | "up"
+  | "down"
+  | "restart"
+  | "stop"
+  | "start"
+  | "pull";
+
+export async function dockerComposeAction(
+  sessionId: string,
+  configFile: string,
+  action: DockerComposeAction
+): Promise<string> {
+  return invoke<string>("docker_compose_action", {
+    sessionId,
+    configFile,
+    action,
+  });
+}
+
+export async function dockerListNetworks(
+  sessionId: string
+): Promise<DockerNetwork[]> {
+  return invoke<DockerNetwork[]>("docker_list_networks", { sessionId });
+}
+
+export async function dockerCreateNetwork(
+  sessionId: string,
+  name: string,
+  driver = "bridge"
+): Promise<void> {
+  return invoke<void>("docker_create_network", { sessionId, name, driver });
+}
+
+export async function dockerRemoveNetwork(
+  sessionId: string,
+  id: string
+): Promise<void> {
+  return invoke<void>("docker_remove_network", { sessionId, id });
+}
+
+export async function dockerPruneNetworks(sessionId: string): Promise<string> {
+  return invoke<string>("docker_prune_networks", { sessionId });
+}
+
+export async function dockerListVolumes(
+  sessionId: string
+): Promise<DockerVolume[]> {
+  return invoke<DockerVolume[]>("docker_list_volumes", { sessionId });
+}
+
+export async function dockerCreateVolume(
+  sessionId: string,
+  name: string
+): Promise<void> {
+  return invoke<void>("docker_create_volume", { sessionId, name });
+}
+
+export async function dockerRemoveVolume(
+  sessionId: string,
+  name: string
+): Promise<void> {
+  return invoke<void>("docker_remove_volume", { sessionId, name });
+}
+
+export async function dockerPruneVolumes(sessionId: string): Promise<string> {
+  return invoke<string>("docker_prune_volumes", { sessionId });
+}
+
+export async function dockerOverview(
+  sessionId: string
+): Promise<DockerOverview> {
+  return invoke<DockerOverview>("docker_overview", { sessionId });
+}
+
+export async function dockerRename(
+  sessionId: string,
+  containerId: string,
+  newName: string
+): Promise<void> {
+  return invoke<void>("docker_rename", { sessionId, containerId, newName });
+}
+
+export async function dockerEnsureDir(
+  sessionId: string,
+  path: string
+): Promise<void> {
+  return invoke<void>("docker_ensure_dir", { sessionId, path });
+}
+
+export async function dockerRestartDaemon(sessionId: string): Promise<void> {
+  return invoke<void>("docker_restart_daemon", { sessionId });
+}
+
 export async function opsSystemdList(
   sessionId: string
 ): Promise<SystemdListResult> {
@@ -387,7 +635,8 @@ export async function opsLogStreamStart(
   sessionId: string,
   kind: "docker" | "systemd",
   target: string,
-  onChunk: (text: string) => void
+  onChunk: (text: string) => void,
+  options?: { tail?: number; timestamps?: boolean }
 ): Promise<string> {
   const channel = new Channel<string>();
   channel.onmessage = (chunk) => onChunk(chunk);
@@ -395,6 +644,8 @@ export async function opsLogStreamStart(
     sessionId,
     kind,
     target,
+    tail: options?.tail ?? 200,
+    timestamps: options?.timestamps ?? false,
     onChunk: channel,
   });
 }

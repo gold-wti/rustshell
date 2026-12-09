@@ -41,6 +41,7 @@ import {
 
 interface Props {
   sessionId?: string;
+  jumpRequest?: { path: string; nonce: number } | null;
 }
 
 type DialogState =
@@ -103,7 +104,7 @@ function joinRemote(base: string, name: string): string {
   return `${base.replace(/\/+$/, "")}/${name}`;
 }
 
-export function SftpPanel({ sessionId }: Props) {
+export function SftpPanel({ sessionId, jumpRequest }: Props) {
   const [cwd, setCwd] = useState(".");
   const [pathInput, setPathInput] = useState(".");
   const [entries, setEntries] = useState<SftpFileEntry[]>([]);
@@ -153,6 +154,12 @@ export function SftpPanel({ sessionId }: Props) {
       setDialog(null);
     }
   }, [sessionId, loadDir]);
+
+  useEffect(() => {
+    if (sessionId && jumpRequest?.path) {
+      loadDir(jumpRequest.path);
+    }
+  }, [sessionId, jumpRequest?.nonce, jumpRequest?.path, loadDir]);
 
   // 点击页面任意处或按 Esc 关闭右键菜单
   useEffect(() => {

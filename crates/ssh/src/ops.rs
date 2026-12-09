@@ -3,22 +3,9 @@ use serde::Serialize;
 
 use crate::sftp::shell_quote;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct DockerContainer {
-    pub id: String,
-    pub name: String,
-    pub image: String,
-    pub state: String,
-    pub status: String,
-    pub ports: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DockerListResult {
-    pub available: bool,
-    pub message: Option<String>,
-    pub containers: Vec<DockerContainer>,
-}
+pub use crate::docker::{
+    build_docker_action_cmd, parse_docker_list, DockerContainer, DockerListResult, DOCKER_LIST_CMD,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemdUnit {
@@ -52,50 +39,9 @@ pub struct CrontabResult {
     pub raw: String,
 }
 
-pub const DOCKER_LIST_CMD: &str = r#"if ! command -v docker >/dev/null 2>&1; then echo "__NO_DOCKER__"; else docker ps -a --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}'; fi"#;
-
 pub const SYSTEMD_LIST_CMD: &str = r#"if ! command -v systemctl >/dev/null 2>&1; then echo "__NO_SYSTEMD__"; else systemctl list-units --type=service --all --no-pager --no-legend --plain; fi"#;
 
 pub const CRONTAB_LIST_CMD: &str = r#"if ! command -v crontab >/dev/null 2>&1; then echo "__NO_CRONTAB__"; else crontab -l 2>/dev/null || true; fi"#;
-
-pub fn parse_docker_list(raw: &str) -> DockerListResult {
-    let trimmed = raw.trim();
-    if trimmed == "__NO_DOCKER__" {
-        return DockerListResult {
-            available: false,
-            message: Some("当前服务器未安装 Docker".to_string()),
-            containers: Vec::new(),
-        };
-    }
-
-    let containers = raw
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim_end_matches('\r');
-            if line.trim().is_empty() {
-                return None;
-            }
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 5 {
-                return None;
-            }
-            Some(DockerContainer {
-                id: cols[0].trim().to_string(),
-                name: cols[1].trim().to_string(),
-                image: cols[2].trim().to_string(),
-                state: cols[3].trim().to_lowercase(),
-                status: cols[4].trim().to_string(),
-                ports: cols.get(5).copied().unwrap_or("").trim().to_string(),
-            })
-        })
-        .collect();
-
-    DockerListResult {
-        available: true,
-        message: None,
-        containers,
-    }
-}
 
 pub fn parse_systemd_list(raw: &str) -> SystemdListResult {
     let trimmed = raw.trim();
@@ -137,17 +83,6 @@ pub fn parse_systemd_list(raw: &str) -> SystemdListResult {
     }
 }
 
-pub fn build_docker_action_cmd(container_id: &str, action: &str) -> Result<String> {
-    let verb = match action {
-        "start" | "stop" | "restart" => action,
-        _ => return Err(anyhow!("不支持的 Docker 操作: {action}")),
-    };
-    if container_id.trim().is_empty() {
-        return Err(anyhow!("容器 ID 不能为空"));
-    }
-    Ok(format!("docker {verb} {}", shell_quote(container_id.trim())))
-}
-
 pub fn build_systemd_action_cmd(unit: &str, action: &str) -> Result<String> {
     let verb = match action {
         "start" | "stop" | "restart" | "reload" => action,
@@ -159,15 +94,27 @@ pub fn build_systemd_action_cmd(unit: &str, action: &str) -> Result<String> {
     Ok(format!("systemctl {verb} {}", shell_quote(unit.trim())))
 }
 
-pub fn build_log_stream_cmd(kind: &str, target: &str) -> Result<String> {
+pub fn build_log_stream_cmd(
+    kind: &str,
+    target: &str,
+    tail: Option<u32>,
+    timestamps: bool,
+) -> Result<String> {
     let target = target.trim();
     if target.is_empty() {
         return Err(anyhow!("日志目标不能为空"));
     }
+    let lines = tail.unwrap_or(200).clamp(50, 5000);
     match kind {
-        "docker" => Ok(format!("docker logs -f --tail 200 {}", shell_quote(target))),
+        "docker" => {
+            let ts = if timestamps { " -t" } else { "" };
+            Ok(format!(
+                "docker logs -f{ts} --tail {lines} {}",
+                shell_quote(target)
+            ))
+        }
         "systemd" => Ok(format!(
-            "journalctl -u {} -f -n 200 --no-pager",
+            "journalctl -u {} -f -n {lines} --no-pager",
             shell_quote(target)
         )),
         _ => Err(anyhow!("不支持的日志类型: {kind}")),

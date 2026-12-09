@@ -3,6 +3,7 @@ import {
   Box,
   Cpu,
   Loader2,
+  Maximize2,
   Play,
   RefreshCw,
   RotateCw,
@@ -25,11 +26,17 @@ interface Props {
   mode: "docker" | "systemd";
   sessionId?: string;
   onEnterContainer?: (containerId: string, containerName: string) => void;
+  onOpenDockerWorkspace?: () => void;
 }
 
 type StatusFilter = "all" | "running" | "stopped";
 
-export function OpsPanel({ mode, sessionId, onEnterContainer }: Props) {
+export function OpsPanel({
+  mode,
+  sessionId,
+  onEnterContainer,
+  onOpenDockerWorkspace,
+}: Props) {
   const [dockerAvailable, setDockerAvailable] = useState(true);
   const [dockerMsg, setDockerMsg] = useState<string | null>(null);
   const [containers, setContainers] = useState<DockerContainer[]>([]);
@@ -195,13 +202,25 @@ export function OpsPanel({ mode, sessionId, onEnterContainer }: Props) {
           </div>
         </div>
 
-        <button
-          onClick={refresh}
-          className="flex items-center gap-1 rounded px-2 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          <span>刷新</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          {mode === "docker" && onOpenDockerWorkspace && available && (
+            <button
+              onClick={onOpenDockerWorkspace}
+              title="在独立标签页中打开完整 Docker 管理工作台"
+              className="flex items-center gap-1 rounded bg-sky-500/15 px-2.5 py-1 text-sky-400 hover:bg-sky-500/25"
+            >
+              <Maximize2 className="h-3 w-3" />
+              <span>打开工作台</span>
+            </button>
+          )}
+          <button
+            onClick={refresh}
+            className="flex items-center gap-1 rounded px-2 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <span>刷新</span>
+          </button>
+        </div>
       </div>
 
       {error && (

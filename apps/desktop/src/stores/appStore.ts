@@ -5,7 +5,7 @@ export type BottomPanelTab = "sftp" | "docker" | "systemd" | "cron";
 
 export interface TerminalTab {
   tabId: string;
-  kind: "ssh" | "docker" | "db";
+  kind: "ssh" | "docker" | "docker-workspace" | "db";
   title: string;
   host?: HostConfig;
   dbConfig?: DbConnectionConfig;
@@ -23,6 +23,7 @@ interface AppStore {
   activeTabId: string | null;
   bottomOpen: boolean;
   bottomTab: BottomPanelTab;
+  sftpJumpRequest: { path: string; nonce: number } | null;
   setHosts: (hosts: HostConfig[]) => void;
   openTab: (host: HostConfig) => void;
   openContainerTab: (
@@ -31,6 +32,7 @@ interface AppStore {
     containerId: string,
     containerName: string
   ) => void;
+  openDockerWorkspaceTab: (host: HostConfig, parentSessionId: string) => void;
   openDbTab: (dbConfig: DbConnectionConfig) => void;
   duplicateTab: (tabId: string) => void;
   disconnectTab: (tabId: string) => void;
@@ -43,6 +45,7 @@ interface AppStore {
   setActiveTab: (tabId: string) => void;
   toggleBottom: () => void;
   setBottomTab: (tab: BottomPanelTab) => void;
+  jumpToSftpPath: (hostId: string, path: string) => void;
 }
 
 export const useAppStore = create<AppStore>((set) => ({
@@ -51,6 +54,7 @@ export const useAppStore = create<AppStore>((set) => ({
   activeTabId: null,
   bottomOpen: true,
   bottomTab: "sftp",
+  sftpJumpRequest: null,
   setHosts: (hosts) => set({ hosts }),
   openTab: (host) =>
     set((state) => {
@@ -84,6 +88,36 @@ export const useAppStore = create<AppStore>((set) => ({
             parentSessionId,
             containerId,
             status: "connecting",
+            reconnectNonce: 0,
+          },
+        ],
+        activeTabId: tabId,
+      };
+    }),
+  openDockerWorkspaceTab: (host, parentSessionId) =>
+    set((state) => {
+      const existing = state.tabs.find(
+        (t) => t.kind === "docker-workspace" && t.host?.id === host.id
+      );
+      if (existing) {
+        return {
+          tabs: state.tabs.map((t) =>
+            t.tabId === existing.tabId ? { ...t, parentSessionId } : t
+          ),
+          activeTabId: existing.tabId,
+        };
+      }
+      const tabId = crypto.randomUUID();
+      return {
+        tabs: [
+          ...state.tabs,
+          {
+            tabId,
+            kind: "docker-workspace",
+            title: `Docker · ${host.name}`,
+            host,
+            parentSessionId,
+            status: "connected",
             reconnectNonce: 0,
           },
         ],
@@ -184,4 +218,20 @@ export const useAppStore = create<AppStore>((set) => ({
   setActiveTab: (tabId) => set({ activeTabId: tabId }),
   toggleBottom: () => set((state) => ({ bottomOpen: !state.bottomOpen })),
   setBottomTab: (bottomTab) => set({ bottomTab, bottomOpen: true }),
+  jumpToSftpPath: (hostId, path) =>
+    set((state) => {
+      const sshTab =
+        state.tabs.find(
+          (t) =>
+            t.kind === "ssh" &&
+            t.host?.id === hostId &&
+            t.status === "connected"
+        ) ?? state.tabs.find((t) => t.kind === "ssh" && t.host?.id === hostId);
+      return {
+        activeTabId: sshTab ? sshTab.tabId : state.activeTabId,
+        bottomOpen: true,
+        bottomTab: "sftp",
+        sftpJumpRequest: { path, nonce: Date.now() },
+      };
+    }),
 }));

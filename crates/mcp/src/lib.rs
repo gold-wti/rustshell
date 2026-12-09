@@ -333,7 +333,8 @@ async fn handle_mcp_post(
             "serverInfo": {
                 "name": "rustshell-mcp",
                 "version": "0.1.0"
-            }
+            },
+            "instructions": "RustShell MCP Server 提供对用户已配置 SSH 服务器（监控、命令执行、SFTP 文件、Docker、Systemd、Crontab）及 MySQL/PostgreSQL 数据库（自动走 SSH 隧道）的安全访问。\n使用指引：\n1. 首次操作服务器前，先调用 list_hosts 获取准确的主机名称（host）或 ID，不要凭空猜测。\n2. 首次操作数据库前，先调用 list_db_connections 获取连接名（connection），再依次调用 db_list_databases / db_list_tables / db_table_schema / db_query。\n3. 工具权限由用户在 RustShell 桌面端实时勾选控制；若某项工具不在列表或返回权限不足，请告知用户在桌面端 MCP 窗口开启对应权限。\n4. 优先使用专用只读工具（server_metrics、docker_logs、systemd_logs、sftp_read_file）排查问题，尽量避免不必要的写操作。"
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {

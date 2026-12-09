@@ -6,8 +6,9 @@ use finalshell_core::{
 use finalshell_db::{ColumnSchema, DbManager, QueryResult, TableInfo};
 use finalshell_mcp::{McpConfig, McpController, McpStateSnapshot};
 use finalshell_ssh::{
-    CrontabResult, DockerListResult, ServerMetrics, SessionManager, SftpDirListing, SystemInfo,
-    SystemdListResult, TransferProgress,
+    CrontabResult, DockerComposeListResult, DockerContainerStat, DockerImage, DockerListResult,
+    DockerNetwork, DockerOverview, DockerRunInput, DockerVolume, ServerMetrics, SessionManager,
+    SftpDirListing, SystemInfo, SystemdListResult, TransferProgress,
 };
 use tauri::{
     ipc::{Channel, InvokeResponseBody},
@@ -398,6 +399,301 @@ async fn ops_docker_exec_tab(
 }
 
 #[tauri::command]
+async fn docker_stats(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<DockerContainerStat>, String> {
+    state
+        .sessions
+        .docker_stats(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_batch_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    ids: Vec<String>,
+    action: String,
+    force: bool,
+    remove_volumes: bool,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_batch_action(&session_id, &ids, &action, force, remove_volumes)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_inspect(
+    state: State<'_, AppState>,
+    session_id: String,
+    container_id: String,
+) -> Result<String, String> {
+    state
+        .sessions
+        .docker_inspect(&session_id, &container_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_run(
+    state: State<'_, AppState>,
+    session_id: String,
+    input: DockerRunInput,
+) -> Result<String, String> {
+    state
+        .sessions
+        .docker_run(&session_id, &input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_prune_containers(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    state
+        .sessions
+        .docker_prune_containers(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_list_images(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<DockerImage>, String> {
+    state
+        .sessions
+        .docker_list_images(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_pull_image(
+    state: State<'_, AppState>,
+    session_id: String,
+    image: String,
+) -> Result<String, String> {
+    state
+        .sessions
+        .docker_pull_image(&session_id, &image)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_remove_image(
+    state: State<'_, AppState>,
+    session_id: String,
+    image_id: String,
+    force: bool,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_remove_image(&session_id, &image_id, force)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_prune_images(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    state
+        .sessions
+        .docker_prune_images(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_list_compose(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<DockerComposeListResult, String> {
+    state
+        .sessions
+        .docker_list_compose(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_compose_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    config_file: String,
+    action: String,
+) -> Result<String, String> {
+    state
+        .sessions
+        .docker_compose_action(&session_id, &config_file, &action)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_list_networks(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<DockerNetwork>, String> {
+    state
+        .sessions
+        .docker_list_networks(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_create_network(
+    state: State<'_, AppState>,
+    session_id: String,
+    name: String,
+    driver: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_create_network(&session_id, &name, &driver)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_remove_network(
+    state: State<'_, AppState>,
+    session_id: String,
+    id: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_remove_network(&session_id, &id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_prune_networks(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    state
+        .sessions
+        .docker_prune_networks(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_list_volumes(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<DockerVolume>, String> {
+    state
+        .sessions
+        .docker_list_volumes(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_create_volume(
+    state: State<'_, AppState>,
+    session_id: String,
+    name: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_create_volume(&session_id, &name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_remove_volume(
+    state: State<'_, AppState>,
+    session_id: String,
+    name: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_remove_volume(&session_id, &name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_prune_volumes(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    state
+        .sessions
+        .docker_prune_volumes(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_overview(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<DockerOverview, String> {
+    state
+        .sessions
+        .docker_overview(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_rename(
+    state: State<'_, AppState>,
+    session_id: String,
+    container_id: String,
+    new_name: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_rename(&session_id, &container_id, &new_name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_ensure_dir(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_ensure_dir(&session_id, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn docker_restart_daemon(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .docker_restart_daemon(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn ops_systemd_list(
     state: State<'_, AppState>,
     session_id: String,
@@ -429,13 +725,22 @@ async fn ops_log_stream_start(
     session_id: String,
     kind: String,
     target: String,
+    tail: Option<u32>,
+    timestamps: Option<bool>,
     on_chunk: Channel<String>,
 ) -> Result<String, String> {
     state
         .sessions
-        .start_log_stream(&session_id, &kind, &target, move |chunk| {
-            let _ = on_chunk.send(chunk);
-        })
+        .start_log_stream(
+            &session_id,
+            &kind,
+            &target,
+            tail,
+            timestamps.unwrap_or(false),
+            move |chunk| {
+                let _ = on_chunk.send(chunk);
+            },
+        )
         .await
         .map_err(|e| e.to_string())
 }
@@ -682,6 +987,29 @@ pub fn run() {
             ops_docker_list,
             ops_docker_action,
             ops_docker_exec_tab,
+            docker_stats,
+            docker_batch_action,
+            docker_inspect,
+            docker_run,
+            docker_prune_containers,
+            docker_list_images,
+            docker_pull_image,
+            docker_remove_image,
+            docker_prune_images,
+            docker_list_compose,
+            docker_compose_action,
+            docker_list_networks,
+            docker_create_network,
+            docker_remove_network,
+            docker_prune_networks,
+            docker_list_volumes,
+            docker_create_volume,
+            docker_remove_volume,
+            docker_prune_volumes,
+            docker_overview,
+            docker_rename,
+            docker_ensure_dir,
+            docker_restart_daemon,
             ops_systemd_list,
             ops_systemd_action,
             ops_log_stream_start,

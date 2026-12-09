@@ -33,8 +33,8 @@
 │   │   └── src/{lib,model,crypto,db}.rs
 │   ├── transport/                       # 传输层抽象（直连 TCP_NODELAY；预留代理/QUIC/KCP）
 │   │   └── src/lib.rs
-│   ├── ssh/                             # SSH 会话池、PTY、SFTP、监控采集、打包传输、本地端口转发隧道
-│   │   └── src/{lib,manager,sftp,monitor,ops}.rs
+│   ├── ssh/                             # SSH 会话池、PTY、SFTP、监控采集、Docker 管理、打包传输、本地端口转发隧道
+│   │   └── src/{lib,manager,sftp,monitor,ops,docker}.rs
 │   ├── db/                              # 基于 sqlx 的 MySQL / PostgreSQL 异步查询引擎
 │   │   └── src/lib.rs
 │   └── mcp/                             # 内置 Streamable HTTP MCP Server（16 个工具 + 8 项实时权限 + 审计日志）
@@ -57,8 +57,11 @@
             ├── TerminalView.tsx         # xterm.js 终端（二进制 Channel + Fit + WebGL + 断开保留输出）
             ├── MonitorSidebar.tsx       # FinalShell 风格左侧实时监控栏 + 系统信息弹窗
             ├── SftpPanel.tsx            # SFTP 面板 + 右键菜单 + 文本编辑器 + 权限/打包弹窗
-            ├── OpsPanel.tsx             # Docker / Systemd 卡片快捷管理
-            ├── LogViewerModal.tsx       # 带 PTY 防残留的实时日志弹窗
+            ├── OpsPanel.tsx             # Docker / Systemd 底部快捷管理（含一键打开 Docker 工作台入口）
+            ├── DockerWorkspace.tsx      # 独立全屏 Docker 工作台 Tab（概览/容器/编排/镜像/网络/存储卷/配置）
+            ├── DockerCreateModal.tsx    # 可视化创建容器弹窗（端口/挂载/环境变量/CMD/特权模式/命令预览）
+            ├── DockerInspectModal.tsx   # 容器详情 Inspect 弹窗（概览/环境变量/挂载卷/网络/JSON + SFTP 联动）
+            ├── LogViewerModal.tsx       # 带 PTY 防残留的实时日志弹窗（行数切换/时间戳/过滤/复制）
             ├── CronPanel.tsx            # Crontab 可视化编辑器 + 源码模式
             ├── DbSidebar.tsx            # 数据库连接列表与右键菜单
             ├── DbConnModal.tsx          # 新建/编辑数据库连接（支持选择 SSH 隧道主机）
@@ -75,12 +78,16 @@
   - 桌面端右上角 `MCP` 窗口支持：**一键启停**、端口与 Token 管理、**「只读模式 / 所有权限」两档预设** + **8 项细粒度权限复选框实时生效**、一键复制 AI 客户端接入 JSON、实时 AI 调用审计日志。
 - **主机管理 & 加密存储**：主机增删改查、可折叠文件夹分组（`host_groups` 表持久化 + 右键菜单新建/重命名/删除文件夹与移动主机）、密码 / 私钥认证、SQLite WAL 持久化、AES-256-GCM 凭据加密。
 - **多标签 SSH 终端 & 标签右键管理**：`russh` PTY 双向流 + Tauri 2 二进制 `Channel<InvokeResponseBody>` 零拷贝推送 + 自动 resize；支持从 Docker 卡片复用宿主机连接一键新开容器独立终端 Tab；顶部标签右键菜单支持 **复制标签 / 连接 / 连接全部 / 断开（保留输出） / 关闭 / 关闭其他 / 关闭全部**。
-- **Docker / Systemd / 定时任务快捷管理（底部多功能面板：`文件 (SFTP)` | `Docker` | `Systemd` | `定时任务`）**：
-  - 极简响应式卡片网格 + 搜索与状态筛选（全部 / 运行中 / 已停止·异常）
-  - Docker：一键进入容器终端（优先 `bash` 回退 `sh`）、实时日志流、重启、启动/停止
-  - Systemd：实时 `journalctl -f` 日志流、重启、启动/停止
+- **Docker 完整管理工作台（双形态：底部快捷抽屉 + 独立全屏 `DockerWorkspace` 标签页）**：
+  - 零 Agent 直连 SSH 执行并采用 `--format '{{json .}}'` 解析，宿主机重连后自动跟随最新 SSH 会话
+  - **容器**：状态计数筛选（所有/已启动/已停止）、表格/卡片视图切换、自动刷新（5s/10s/30s）、异步 CPU%/内存% 监控、IP/编排项目/端口展示；单容器支持终端、实时日志、启停/重启/暂停/恢复/强杀/重命名/详情 Inspect/删除；底部批量操作栏与一键清理；可视化创建容器（端口/挂载/环境变量/CMD/特权模式 + `docker run` 预览）
+  - **编排 (Compose)**：项目列表、`up -d`/`down`/`restart`/`pull`、**新建编排**（自动建目录 + 写 YAML + 启动）与**在线编辑 YAML 并重新部署**
+  - **镜像 / 网络 / 存储卷**：镜像拉取、删除/强删、清理、使用状态识别与一键创建容器；网络与存储卷列表/新建/删除/清理；存储卷与容器挂载点支持**一键跳转 SFTP 打开宿主机目录**
+  - **概览 & 配置**：Docker 版本、资源计数与 `docker system df` 磁盘占用；在线编辑 `/etc/docker/daemon.json`（内置镜像加速源与日志切割预设）并一键重启 Docker 服务
+- **Systemd / 定时任务快捷管理（底部多功能面板：`文件 (SFTP)` | `Docker` | `Systemd` | `定时任务`）**：
+  - Systemd：极简响应式卡片网格 + 搜索与状态筛选、实时 `journalctl -f` 日志流、重启、启动/停止
   - 定时任务（Crontab 可视化编辑器，`CronPanel.tsx`）：常用周期预设、5 段可视化输入、实时中文执行说明预览、一键启用/禁用、删除与源码模式（通过 SSH stdin 管道安全写入 `crontab -`）
-  - 实时日志弹窗（`LogViewerModal`）：带 PTY 防远端僵尸进程、支持暂停滚动、关键词过滤、复制与清空
+  - 实时日志弹窗（`LogViewerModal`）：带 PTY 防远端僵尸进程、支持历史行数切换（200/500/1000）、Docker 时间戳开关、暂停滚动、关键词过滤、复制与清空
 - **FinalShell 风格左侧实时监控栏**（零 Agent，单次复合 `exec` 采集）：
   - IP 一键复制、`系统信息` 详情弹窗（OS / 内核 / 架构 / CPU 型号核数 / 内存 / 运行时间）
   - 运行天数、1/5/15 分钟负载、CPU / 内存 / 交换 彩色进度条
