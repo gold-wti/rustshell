@@ -1,0 +1,21 @@
+[package]
+name = "finalshell-license"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "license-keygen"
+path = "src/bin/license_keygen.rs"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+base64.workspace = true
+rand.workspace = true
+uuid.workspace = true
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+machine-uid = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

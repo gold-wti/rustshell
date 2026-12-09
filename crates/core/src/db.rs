@@ -94,6 +94,11 @@ CREATE TABLE IF NOT EXISTS command_history_enc (
     updated_at  INTEGER NOT NULL,
     deleted_at  INTEGER
 );
+CREATE TABLE IF NOT EXISTS app_meta_enc (
+    key         TEXT PRIMARY KEY,
+    payload_enc BLOB NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
 ";
 
 impl Database {
@@ -606,6 +611,49 @@ impl Database {
             "UPDATE db_connections_enc SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![ts, id],
         )?;
+        Ok(())
+    }
+
+    /// 读取加密的应用元数据（如授权证书、远程策略缓存、单调时钟高水位）
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT payload_enc FROM app_meta_enc WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok();
+        match blob {
+            Some(b) => {
+                let aad = format!("app_meta:{key}");
+                let bytes = self.vault.decrypt_with_aad(&b, aad.as_bytes())?;
+                Ok(Some(String::from_utf8(bytes)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// 写入加密的应用元数据（AES-256-GCM + AAD，防本地直接篡改）
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let aad = format!("app_meta:{key}");
+        let enc = self.vault.encrypt_with_aad(value.as_bytes(), aad.as_bytes())?;
+        let ts = now_ms();
+        conn.execute(
+            "INSERT INTO app_meta_enc (key, payload_enc, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                payload_enc = excluded.payload_enc,
+                updated_at = excluded.updated_at",
+            params![key, enc, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM app_meta_enc WHERE key = ?1", params![key])?;
         Ok(())
     }
 }

@@ -902,3 +902,65 @@ export async function mcpStop(): Promise<McpStateSnapshot> {
 export async function mcpClearLogs(): Promise<McpStateSnapshot> {
   return invoke<McpStateSnapshot>("mcp_clear_logs");
 }
+
+export type LicenseFeature =
+  | "docker_workspace"
+  | "database_manager"
+  | "mcp_server"
+  | "pack_transfer"
+  | "cloud_sync"
+  | "network_accel";
+
+export type PolicyMode = "open_beta" | "commercial";
+export type FeatureTier = "free" | "pro" | "cloud";
+
+export interface FeatureEntitlement {
+  feature: LicenseFeature;
+  name: string;
+  tier: FeatureTier;
+  allowed: boolean;
+  reason: string;
+}
+
+export interface LicenseStatus {
+  machine_id: string;
+  policy_mode: PolicyMode;
+  policy_version: number;
+  beta_active: boolean;
+  beta_expires_at: number;
+  pro_unlocked: boolean;
+  pro_lifetime: boolean;
+  cloud_active: boolean;
+  cloud_expires_at?: number | null;
+  license_id?: string | null;
+  user_label?: string | null;
+  notice?: string | null;
+  purchase_url?: string | null;
+  policy_url_configured: boolean;
+  clock_tampered: boolean;
+  features: FeatureEntitlement[];
+}
+
+export async function licenseStatus(): Promise<LicenseStatus> {
+  return invoke<LicenseStatus>("license_status");
+}
+
+export async function licenseActivate(
+  licenseKey: string
+): Promise<LicenseStatus> {
+  return invoke<LicenseStatus>("license_activate", { licenseKey });
+}
+
+export async function licenseClear(): Promise<LicenseStatus> {
+  return invoke<LicenseStatus>("license_clear");
+}
+
+export async function licenseRefreshPolicy(): Promise<LicenseStatus> {
+  return invoke<LicenseStatus>("license_refresh_policy");
+}
+
+export async function licenseApplyPolicy(
+  signedPolicyJson: string
+): Promise<LicenseStatus> {
+  return invoke<LicenseStatus>("license_apply_policy", { signedPolicyJson });
+}

@@ -29,6 +29,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -37,5 +38,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMzRUFERjkwRTIwREM5QTMKUldTanlRM2lrTi9xTTBlek9uMlArSEtIT0paRWlGMVhzZzNmK1RRbk8wSWlRVERVYSt4cTZZTmIK",
+      "endpoints": [
+        "https://rustshell.0800888.xyz/updates/latest.json"
+      ]
+    }
   }
 }

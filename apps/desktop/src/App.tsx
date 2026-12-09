@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowDownCircle,
   Box,
   Clock,
   Cpu,
+  Crown,
   Database,
   FolderOpen,
   Lock,
@@ -24,6 +26,8 @@ import {
   deleteHost,
   HostConfig,
   HostInput,
+  licenseStatus,
+  LicenseStatus,
   listDbConnections,
   listGroups,
   listHosts,
@@ -36,6 +40,7 @@ import {
   vaultStatus,
   VaultStatus,
 } from "./api/tauri";
+import { check, Update } from "@tauri-apps/plugin-updater";
 import { BottomPanelTab, useAppStore } from "./stores/appStore";
 import { TerminalView } from "./components/TerminalView";
 import { HostModal } from "./components/HostModal";
@@ -51,6 +56,8 @@ import { DockerWorkspace } from "./components/DockerWorkspace";
 import { McpModal } from "./components/McpModal";
 import { LockScreen } from "./components/LockScreen";
 import { SecurityModal } from "./components/SecurityModal";
+import { LicenseModal } from "./components/LicenseModal";
+import { UpdateModal } from "./components/UpdateModal";
 
 export default function App() {
   const {
@@ -91,6 +98,10 @@ export default function App() {
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [mcpRunning, setMcpRunning] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [licenseModalOpen, setLicenseModalOpen] = useState(false);
+  const [license, setLicense] = useState<LicenseStatus | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
   const [vaultChecked, setVaultChecked] = useState(false);
   const [vault, setVault] = useState<VaultStatus>({
     password_enabled: false,
@@ -187,6 +198,17 @@ export default function App() {
     mcpGetState()
       .then((s) => setMcpRunning(s.running))
       .catch(() => {});
+    licenseStatus()
+      .then((l) => setLicense(l))
+      .catch(() => {});
+    const updateTimer = window.setTimeout(() => {
+      check()
+        .then((u) => {
+          if (u) setAvailableUpdate(u);
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => window.clearTimeout(updateTimer);
   }, [vaultChecked, vault.unlocked, refreshData]);
 
   const handleManualLock = useCallback(async () => {
@@ -198,6 +220,8 @@ export default function App() {
       setDbConns([]);
       setMcpRunning(false);
       setSecurityModalOpen(false);
+      setLicenseModalOpen(false);
+      setLicense(null);
       setMcpModalOpen(false);
       setVault(next);
     } catch {
@@ -529,6 +553,30 @@ export default function App() {
               </button>
             )}
 
+            {availableUpdate && (
+              <button
+                onClick={() => setUpdateModalOpen(true)}
+                title={`发现新版本 v${availableUpdate.version}，点击更新`}
+                className="flex items-center gap-1 rounded-md bg-emerald-500/15 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/25"
+              >
+                <ArrowDownCircle className="h-3.5 w-3.5" />
+                <span>更新 v{availableUpdate.version}</span>
+              </button>
+            )}
+
+            <button
+              onClick={() => setLicenseModalOpen(true)}
+              title="授权状态、云服务与软件更新"
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
+                license?.cloud_active
+                  ? "bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                  : "bg-sky-500/15 text-sky-300 hover:bg-sky-500/25"
+              }`}
+            >
+              <Crown className="h-3.5 w-3.5" />
+              <span>{license?.cloud_active ? "高级云" : "免费版"}</span>
+            </button>
+
             <button
               onClick={() => setSecurityModalOpen(true)}
               title="数据加密与启动密码设置"
@@ -740,6 +788,23 @@ export default function App() {
           onStatusChange={setVault}
           onLockNow={handleManualLock}
           onClose={() => setSecurityModalOpen(false)}
+        />
+      )}
+
+      {licenseModalOpen && license && (
+        <LicenseModal
+          status={license}
+          onStatusChange={setLicense}
+          onCheckUpdate={() => setUpdateModalOpen(true)}
+          onClose={() => setLicenseModalOpen(false)}
+        />
+      )}
+
+      {updateModalOpen && (
+        <UpdateModal
+          initialUpdate={availableUpdate}
+          onUpdateFound={setAvailableUpdate}
+          onClose={() => setUpdateModalOpen(false)}
         />
       )}
 

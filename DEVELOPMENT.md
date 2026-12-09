@@ -31,6 +31,8 @@
 ├── crates/
 │   ├── core/                            # 数据模型、SQLite、凭据加密 Vault
 │   │   └── src/{lib,model,crypto,db}.rs
+│   ├── license/                         # Ed25519 双证书授权引擎（远程策略 + 离线激活码 + 签发 CLI）
+│   │   └── src/{lib.rs,bin/license_keygen.rs}
 │   ├── transport/                       # 传输层抽象（直连 TCP_NODELAY；预留代理/QUIC/KCP）
 │   │   └── src/lib.rs
 │   ├── ssh/                             # SSH 会话池、PTY、SFTP、监控采集、Docker 管理、打包传输、本地端口转发隧道
@@ -68,13 +70,22 @@
             ├── DbWorkspace.tsx          # 独立数据库工作区 Tab（库表树 + SQL 编辑器 + 分页/结构/导出）
             ├── McpModal.tsx             # 内置 MCP Server 启停、权限档位/细粒度勾选、JSON 复制与审计日志
             ├── LockScreen.tsx           # 启动密码解锁屏（Argon2id 验证、防暴力冷却、清空重置确认）
-            └── SecurityModal.tsx        # 数据加密与启动锁管理（开关密码、改密、闲置自动锁定、立即锁定）
+            ├── SecurityModal.tsx        # 数据加密与启动锁管理（开关密码、改密、闲置自动锁定、立即锁定）
+            ├── LicenseModal.tsx         # 授权与权益中心（公测/Pro 买断/云服务年费状态、设备指纹、离线激活码与策略同步）
+            └── UpdateModal.tsx          # 应用内自动更新弹窗（Ed25519 验签下载进度与一键重启更新）
 ```
 
 ---
 
 ## 3. 已完成功能清单
 
+- **应用内自动更新（Tauri 2 Updater + Cloudflare）**：
+  - 集成 `tauri-plugin-updater` + `tauri-plugin-process`，更新清单托管在 `https://rustshell.0800888.xyz/updates/latest.json`（与授权 Worker 共用），安装包支持 Ed25519 签名校验（私钥保存在 `.secrets/updater.key`，已加入 `.gitignore`）。
+  - 解锁后静默检查新版本，有更新时顶栏显示「更新 vX.Y.Z」，并支持在「授权」弹窗手动触发「检查软件更新」；已内置 [.github/workflows/release.yml](file:///Users/admin/Documents/ssh软件/.github/workflows/release.yml) 跨平台自动发版流水线。
+- **双证书商业化授权体系（Ed25519 远程策略 + 离线激活码）**：
+  - 三层权益分离：**基础功能永久免费**（SSH / SFTP / 主机管理 / 基础监控 / Systemd / Crontab / 加密锁）、**Pro 高级功能永久买断**（Docker 工作台 / 数据库管理 / 内置 MCP Server / SFTP 打包传输）、**云服务按年续费**（多设备加密云同步 / 海外加速节点）。
+  - 支持公测期全功能限免与未来**一键远程切换正式收费**：通过编译期注入 `RUSTSHELL_LICENSE_PUBKEY` 与 `RUSTSHELL_POLICY_URL`（托管静态签名 `policy.json`），所有已发布版本启动时静默验签更新策略；配合加密 SQLite `app_meta_enc` 持久化策略缓存与单调时钟防回拨保护。
+  - 内置发码与签发 CLI：`cargo run -p finalshell-license --bin license-keygen -- init | sign-license | sign-policy | verify-license | verify-policy`。
 - **全量数据加密 & 启动密码锁（信封加密 DEK + KEK）**：
   - 所有本地业务数据（主机名、IP、端口、用户名、密码/私钥、分组名、SSH 指纹、数据库连接、MCP Token）全部采用 **AES-256-GCM（带 AAD）整行加密**落盘，`known_hosts` / `host_groups` 使用 **HMAC-SHA256 盲索引**，旧版明文库自动原子迁移并彻底清除历史明文页面与 WAL 残留。
   - 顶栏「安全」入口支持**随时开启 / 修改 / 关闭启动密码**（Argon2id 64MiB 派生 KEK 包装 32B DEK，开启后安全覆写删除磁盘 `vault.key`；无密码无法解密任何数据）。
