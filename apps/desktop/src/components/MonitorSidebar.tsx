@@ -214,6 +214,19 @@ export function MonitorSidebar({ sessionId, hostIp }: Props) {
       ? Math.round((metrics.swap_used_kb / metrics.swap_total_kb) * 100)
       : 0;
   const cpuPct = metrics ? Math.round(metrics.cpu_percent) : 0;
+  const rootDisk = useMemo(() => {
+    if (!metrics || metrics.disks.length === 0) return null;
+    return (
+      metrics.disks.find((d) => d.mount === "/") ?? metrics.disks[0] ?? null
+    );
+  }, [metrics]);
+  const rootDiskUsedKb = rootDisk
+    ? Math.max(0, rootDisk.total_kb - rootDisk.avail_kb)
+    : 0;
+  const rootDiskPct =
+    rootDisk && rootDisk.total_kb > 0
+      ? Math.round((rootDiskUsedKb / rootDisk.total_kb) * 100)
+      : 0;
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden text-[11px] text-zinc-200">
@@ -313,6 +326,31 @@ export function MonitorSidebar({ sessionId, hostIp }: Props) {
                 {metrics
                   ? `${formatKb(metrics.swap_used_kb)}/${formatKb(metrics.swap_total_kb)}`
                   : "0/0"}
+              </span>
+            </div>
+          </div>
+
+          <div
+            className="flex items-center gap-1.5"
+            title={
+              rootDisk
+                ? `根分区 ${rootDisk.mount}（可用 ${formatKb(rootDisk.avail_kb)}）`
+                : "根分区磁盘占用"
+            }
+          >
+            <span className="w-7 shrink-0 text-zinc-400">磁盘</span>
+            <div className="relative h-4 flex-1 overflow-hidden rounded-xs bg-zinc-950 border border-zinc-800">
+              <div
+                className={`h-full transition-all duration-300 ${barColor(rootDiskPct)}`}
+                style={{ width: `${Math.min(rootDiskPct, 100)}%` }}
+              />
+              <span className="absolute inset-y-0 left-1.5 flex items-center font-mono text-[10px] text-zinc-100">
+                {rootDiskPct}%
+              </span>
+              <span className="absolute inset-y-0 right-1.5 flex items-center font-mono text-[10px] text-zinc-300">
+                {rootDisk
+                  ? `${formatKb(rootDiskUsedKb)}/${formatKb(rootDisk.total_kb)}`
+                  : "--"}
               </span>
             </div>
           </div>
@@ -542,25 +580,67 @@ export function MonitorSidebar({ sessionId, hostIp }: Props) {
         </div>
       </div>
 
-      {/* 6. 磁盘挂载点列表 */}
+      {/* 6. TCP 连接状态 + 监听端口列表 */}
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="grid grid-cols-[1fr_84px] border-b border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[10px] font-medium text-zinc-400">
-          <span>路径</span>
-          <span className="text-right">可用/大小</span>
+        <div className="flex items-center justify-between gap-1 border-b border-zinc-800 bg-zinc-900/90 px-2 py-1 text-[10px]">
+          <span className="font-medium text-zinc-400">TCP</span>
+          <div className="flex items-center gap-2 font-mono">
+            <span title="活跃连接 (ESTABLISHED)" className="text-emerald-400">
+              活跃 {metrics?.tcp.established ?? 0}
+            </span>
+            <span title="等待关闭 (TIME_WAIT)" className="text-zinc-400">
+              TW {metrics?.tcp.time_wait ?? 0}
+            </span>
+            <span title="监听端口数 (LISTEN)" className="text-sky-400">
+              监听 {metrics?.tcp.listen ?? 0}
+            </span>
+            {(metrics?.tcp.close_wait ?? 0) > 0 && (
+              <span title="可能存在连接泄漏 (CLOSE_WAIT)" className="text-red-400">
+                CW {metrics?.tcp.close_wait}
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="grid grid-cols-[46px_1fr_64px] border-b border-zinc-800 bg-zinc-900/50 px-2 py-0.5 text-[10px] font-medium text-zinc-500">
+          <span>端口</span>
+          <span>进程</span>
+          <span className="text-right">监听</span>
         </div>
         <div className="flex-1 overflow-y-auto divide-y divide-zinc-800/40">
-          {metrics?.disks.map((d) => (
-            <div
-              key={d.mount}
-              title={d.mount}
-              className="grid grid-cols-[1fr_84px] items-center px-2.5 py-1 text-[10px] hover:bg-zinc-800/50"
-            >
-              <span className="truncate font-mono text-zinc-300">{d.mount}</span>
-              <span className="text-right font-mono text-zinc-400">
-                {formatKb(d.avail_kb)}/{formatKb(d.total_kb)}
-              </span>
+          {!metrics ? (
+            <div className="py-3 text-center text-[10px] text-zinc-500">
+              采集端口中...
             </div>
-          ))}
+          ) : metrics.listening_ports.length === 0 ? (
+            <div className="py-3 text-center text-[10px] text-zinc-500">
+              暂无监听端口
+            </div>
+          ) : (
+            metrics.listening_ports.map((p) => {
+              const isPublic = p.bind === "0.0.0.0" || p.bind === "*";
+              return (
+                <div
+                  key={`${p.port}-${p.bind}`}
+                  title={`${p.bind}:${p.port} (${p.process})`}
+                  className="grid grid-cols-[46px_1fr_64px] items-center px-2 py-1 text-[10px] hover:bg-zinc-800/50"
+                >
+                  <span className="font-mono font-medium text-sky-400">
+                    {p.port}
+                  </span>
+                  <span className="truncate pr-1 font-mono text-zinc-300">
+                    {p.process}
+                  </span>
+                  <span
+                    className={`truncate text-right font-mono ${
+                      isPublic ? "text-amber-400/90" : "text-zinc-500"
+                    }`}
+                  >
+                    {p.bind === "0.0.0.0" ? "全部" : p.bind === "127.0.0.1" ? "本地" : p.bind}
+                  </span>
+                </div>
+              );
+            })
+          )}
         </div>
       </div>
 

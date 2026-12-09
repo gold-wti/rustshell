@@ -318,6 +318,19 @@ export interface DiskStat {
   total_kb: number;
 }
 
+export interface TcpSummary {
+  established: number;
+  time_wait: number;
+  listen: number;
+  close_wait: number;
+}
+
+export interface ListeningPort {
+  port: number;
+  bind: string;
+  process: string;
+}
+
 export interface ServerMetrics {
   uptime_secs: number;
   load_avg: [number, number, number];
@@ -329,6 +342,8 @@ export interface ServerMetrics {
   processes: ProcessStat[];
   interfaces: NetInterfaceStat[];
   disks: DiskStat[];
+  tcp: TcpSummary;
+  listening_ports: ListeningPort[];
   rtt_ms: number;
 }
 

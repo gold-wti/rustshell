@@ -10,6 +10,8 @@ pub use docker::{
     DockerVolume,
 };
 pub use manager::{ClientHandler, LocalTunnel, SessionId, SessionManager, SshSessionHandle};
-pub use monitor::{DiskStat, NetInterfaceStat, ProcessStat, ServerMetrics, SystemInfo};
+pub use monitor::{
+    DiskStat, ListeningPort, NetInterfaceStat, ProcessStat, ServerMetrics, SystemInfo, TcpSummary,
+};
 pub use ops::{CronJob, CrontabResult, SystemdListResult, SystemdUnit};
 pub use sftp::{SftpDirListing, SftpFileEntry, TransferProgress};

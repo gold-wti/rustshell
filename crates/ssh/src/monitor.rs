@@ -24,6 +24,21 @@ pub struct DiskStat {
     pub total_kb: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TcpSummary {
+    pub established: u32,
+    pub time_wait: u32,
+    pub listen: u32,
+    pub close_wait: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    pub bind: String,
+    pub process: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerMetrics {
     pub uptime_secs: u64,
@@ -36,6 +51,8 @@ pub struct ServerMetrics {
     pub processes: Vec<ProcessStat>,
     pub interfaces: Vec<NetInterfaceStat>,
     pub disks: Vec<DiskStat>,
+    pub tcp: TcpSummary,
+    pub listening_ports: Vec<ListeningPort>,
     pub rtt_ms: u64,
 }
 
@@ -60,6 +77,8 @@ echo "===MEM==="; cat /proc/meminfo 2>/dev/null
 echo "===NET==="; cat /proc/net/dev 2>/dev/null
 echo "===DISK==="; df -kP 2>/dev/null
 echo "===PS==="; ps -eo rss=,pcpu=,comm= --sort=-pcpu 2>/dev/null | head -n 15
+echo "===TCP==="; if command -v ss >/dev/null 2>&1; then ss -ant 2>/dev/null | awk 'NR>1{s[$1]++} END{for(k in s) print k, s[k]}'; elif command -v netstat >/dev/null 2>&1; then netstat -ant 2>/dev/null | awk 'NR>2{s[$6]++} END{for(k in s) print k, s[k]}'; fi
+echo "===PORTS==="; if command -v ss >/dev/null 2>&1; then ss -tlnp 2>/dev/null | tail -n +2; elif command -v netstat >/dev/null 2>&1; then netstat -tlnp 2>/dev/null | tail -n +3; fi
 "#;
 
 pub const COLLECT_SYSINFO_CMD: &str = r#"
@@ -105,6 +124,9 @@ impl MonitorState {
             self.parse_net(sections.get("NET").map(|s| s.as_str()).unwrap_or(""), elapsed_secs);
         let disks = parse_disks(sections.get("DISK").map(|s| s.as_str()).unwrap_or(""));
         let processes = parse_processes(sections.get("PS").map(|s| s.as_str()).unwrap_or(""));
+        let tcp = parse_tcp_summary(sections.get("TCP").map(|s| s.as_str()).unwrap_or(""));
+        let listening_ports =
+            parse_listening_ports(sections.get("PORTS").map(|s| s.as_str()).unwrap_or(""));
 
         ServerMetrics {
             uptime_secs,
@@ -117,6 +139,8 @@ impl MonitorState {
             processes,
             interfaces,
             disks,
+            tcp,
+            listening_ports,
             rtt_ms,
         }
     }
@@ -323,4 +347,123 @@ fn parse_processes(text: &str) -> Vec<ProcessStat> {
             })
         })
         .collect()
+}
+
+fn parse_tcp_summary(text: &str) -> TcpSummary {
+    let mut summary = TcpSummary::default();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(state) = parts.next() else { continue };
+        let Some(count) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        match state.to_uppercase().as_str() {
+            "ESTAB" | "ESTABLISHED" => summary.established += count,
+            "TIME-WAIT" | "TIME_WAIT" => summary.time_wait += count,
+            "LISTEN" => summary.listen += count,
+            "CLOSE-WAIT" | "CLOSE_WAIT" => summary.close_wait += count,
+            _ => {}
+        }
+    }
+    summary
+}
+
+fn parse_listening_ports(text: &str) -> Vec<ListeningPort> {
+    let mut seen: HashMap<(u16, String), String> = HashMap::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+
+        // ss -tlnp:    LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=...,fd=...))
+        // netstat:     tcp    0 0   0.0.0.0:22 0.0.0.0:* LISTEN 1234/sshd
+        let (local_addr, process) = if cols[0].eq_ignore_ascii_case("LISTEN") {
+            let proc_name = extract_ss_process(line);
+            (cols[3], proc_name)
+        } else if cols[0].starts_with("tcp") {
+            let proc_name = cols
+                .get(6)
+                .and_then(|s| s.split_once('/').map(|(_, n)| n.to_string()))
+                .unwrap_or_else(|| "-".to_string());
+            (cols[3], proc_name)
+        } else {
+            continue;
+        };
+
+        let Some((bind_raw, port_str)) = local_addr.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            continue;
+        };
+
+        let bind = match bind_raw.trim_matches(|c| c == '[' || c == ']') {
+            "" | "*" | "::" | "0.0.0.0" => "0.0.0.0".to_string(),
+            "127.0.0.1" | "::1" | "127.0.0.53%lo" => "127.0.0.1".to_string(),
+            other => other.split('%').next().unwrap_or(other).to_string(),
+        };
+
+        let entry = seen.entry((port, bind)).or_insert_with(|| "-".to_string());
+        if entry == "-" && !process.is_empty() && process != "-" {
+            *entry = process;
+        }
+    }
+
+    let mut list: Vec<ListeningPort> = seen
+        .into_iter()
+        .map(|((port, bind), process)| ListeningPort {
+            port,
+            bind,
+            process,
+        })
+        .collect();
+    list.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.bind.cmp(&b.bind)));
+    list
+}
+
+fn extract_ss_process(line: &str) -> String {
+    if let Some(idx) = line.find("users:((\"") {
+        let rest = &line[idx + 9..];
+        if let Some(end) = rest.find('"') {
+            let name = rest[..end].trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    "-".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_tcp_and_listening_ports() {
+        let tcp_raw = "ESTAB 42\nTIME-WAIT 11\nLISTEN 8\nCLOSE-WAIT 1\n";
+        let tcp = parse_tcp_summary(tcp_raw);
+        assert_eq!(tcp.established, 42);
+        assert_eq!(tcp.time_wait, 11);
+        assert_eq!(tcp.listen, 8);
+        assert_eq!(tcp.close_wait, 1);
+
+        let ports_raw = r#"LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=812,fd=3))
+LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=812,fd=4))
+LISTEN 0 511 127.0.0.1:3306 0.0.0.0:* users:(("mysqld",pid=1024,fd=21))
+LISTEN 0 511 *:443 *:* users:(("nginx",pid=501,fd=7))"#;
+        let ports = parse_listening_ports(ports_raw);
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[0].port, 22);
+        assert_eq!(ports[0].process, "sshd");
+        assert_eq!(ports[1].port, 443);
+        assert_eq!(ports[1].bind, "0.0.0.0");
+        assert_eq!(ports[2].port, 3306);
+        assert_eq!(ports[2].bind, "127.0.0.1");
+    }
 }
