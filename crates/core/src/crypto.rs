@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use zeroize::Zeroizing;
+pub use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 12;
 const DEK_AAD: &[u8] = b"rustshell-dek-v1";
@@ -429,17 +430,38 @@ fn wrap_dek(dek: &[u8; 32], password: &str) -> Result<(KdfParams, String)> {
     Ok((kdf, B64.encode(wrapped)))
 }
 
+pub fn set_owner_only_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        if path.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 pub fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(content)?;
+        let _ = file.sync_all();
+    }
+    set_owner_only_permissions(&tmp);
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -449,11 +471,20 @@ pub fn secure_remove_file(path: &Path) {
         return;
     }
     if let Ok(meta) = std::fs::metadata(path) {
-        let len = meta.len().min(64 * 1024) as usize;
-        if len > 0 {
-            let mut junk = vec![0u8; len];
-            rand::thread_rng().fill_bytes(&mut junk);
-            let _ = std::fs::write(path, &junk);
+        let mut remaining = meta.len();
+        if remaining > 0 {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+                let mut buf = [0u8; 64 * 1024];
+                while remaining > 0 {
+                    let chunk = (remaining as usize).min(buf.len());
+                    rand::thread_rng().fill_bytes(&mut buf[..chunk]);
+                    if file.write_all(&buf[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk as u64;
+                }
+                let _ = file.sync_all();
+            }
         }
     }
     let _ = std::fs::remove_file(path);

@@ -316,8 +316,31 @@ impl SessionManager {
             if let Some(sftp) = session.sftp.get() {
                 let _ = sftp.close().await;
             }
+            let _ = session
+                .handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await;
         }
         Ok(())
+    }
+
+    /// 锁屏或退出时主动断开全部 SSH 会话、PTY、SFTP 与实时日志流
+    pub async fn disconnect_all(&self) {
+        let stream_ids: Vec<String> = self
+            .log_streams
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for sid in stream_ids {
+            if let Some((_, tx)) = self.log_streams.remove(&sid) {
+                let _ = tx.send(()).await;
+            }
+        }
+
+        let session_ids: Vec<String> = self.sessions.iter().map(|e| e.key().clone()).collect();
+        for id in session_ids {
+            let _ = self.disconnect(&id).await;
+        }
     }
 
     async fn get_sftp(&self, session_id: &str) -> Result<Arc<SftpSession>> {

@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use finalshell_core::{
-    Database, DbConnectionConfig, DbConnectionInput, HostConfig, HostInput, Vault, VaultStatus,
-    VaultStore,
+    crypto::Zeroizing, Database, DbConnectionConfig, DbConnectionInput, HostConfig, HostInput,
+    Vault, VaultStatus, VaultStore,
 };
 use finalshell_db::{ColumnSchema, DbManager, QueryResult, TableInfo};
 use finalshell_mcp::{McpConfig, McpController, McpStateSnapshot};
@@ -77,6 +77,7 @@ async fn vault_unlock(
     state: State<'_, AppState>,
     password: String,
 ) -> Result<VaultStatus, String> {
+    let password = Zeroizing::new(password);
     if state.is_unlocked() {
         return Ok(state.vault_store.status(true));
     }
@@ -102,6 +103,8 @@ async fn vault_lock(state: State<'_, AppState>) -> Result<VaultStatus, String> {
     let taken = state.services.write().unwrap().take();
     if let Some(svc) = taken {
         let _ = svc.mcp.stop().await;
+        svc.db_manager.disconnect_all().await;
+        svc.sessions.disconnect_all().await;
         drop(svc);
     }
     Ok(state.vault_store.status(false))
@@ -112,6 +115,7 @@ async fn vault_enable_password(
     state: State<'_, AppState>,
     new_password: String,
 ) -> Result<VaultStatus, String> {
+    let new_password = Zeroizing::new(new_password);
     let svc = state.require_unlocked()?;
     let store = Arc::clone(&state.vault_store);
     let vault = svc.vault.clone();
@@ -128,6 +132,8 @@ async fn vault_change_password(
     old_password: String,
     new_password: String,
 ) -> Result<VaultStatus, String> {
+    let old_password = Zeroizing::new(old_password);
+    let new_password = Zeroizing::new(new_password);
     let _ = state.require_unlocked()?;
     let store = Arc::clone(&state.vault_store);
     tokio::task::spawn_blocking(move || store.change_password(&old_password, &new_password))
@@ -142,6 +148,7 @@ async fn vault_disable_password(
     state: State<'_, AppState>,
     current_password: String,
 ) -> Result<VaultStatus, String> {
+    let current_password = Zeroizing::new(current_password);
     let _ = state.require_unlocked()?;
     let store = Arc::clone(&state.vault_store);
     tokio::task::spawn_blocking(move || store.disable_password(&current_password))
@@ -169,6 +176,8 @@ async fn vault_reset_all(state: State<'_, AppState>) -> Result<VaultStatus, Stri
     let taken = state.services.write().unwrap().take();
     if let Some(svc) = taken {
         let _ = svc.mcp.stop().await;
+        svc.db_manager.disconnect_all().await;
+        svc.sessions.disconnect_all().await;
         drop(svc);
     }
     state

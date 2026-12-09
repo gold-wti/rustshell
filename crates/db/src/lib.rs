@@ -155,6 +155,14 @@ impl DbManager {
         }
     }
 
+    /// 锁屏或退出时主动关闭所有数据库连接池与关联的本地 SSH 转发隧道
+    pub async fn disconnect_all(&self) {
+        let ids: Vec<String> = self.sessions.iter().map(|e| e.key().clone()).collect();
+        for id in ids {
+            self.disconnect(&id).await;
+        }
+    }
+
     fn get_session(&self, session_id: &str) -> Result<Arc<DbSession>> {
         self.sessions
             .get(session_id)

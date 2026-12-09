@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::crypto::{secure_remove_file, Vault};
+use crate::crypto::{secure_remove_file, set_owner_only_permissions, Vault};
 use crate::model::{
     AuthType, DbConnectionConfig, DbConnectionInput, DbType, HostConfig, HostInput, TransportMode,
 };
@@ -110,6 +110,9 @@ impl Database {
 
         let conn = Connection::open(path)?;
         conn.execute_batch(ENCRYPTED_SCHEMA)?;
+        set_owner_only_permissions(path);
+        set_owner_only_permissions(Path::new(&format!("{}-wal", path.display())));
+        set_owner_only_permissions(Path::new(&format!("{}-shm", path.display())));
         Ok(Self {
             conn: Mutex::new(conn),
             vault,
