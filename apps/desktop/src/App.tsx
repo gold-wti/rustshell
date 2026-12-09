@@ -6,9 +6,11 @@ import {
   Cpu,
   Database,
   FolderOpen,
+  Lock,
   PanelBottom,
   Plus,
   Server,
+  ShieldCheck,
   Sparkles,
   Terminal as TerminalIcon,
   X,
@@ -30,6 +32,9 @@ import {
   renameGroup,
   saveDbConnection,
   saveHost,
+  vaultLock,
+  vaultStatus,
+  VaultStatus,
 } from "./api/tauri";
 import { BottomPanelTab, useAppStore } from "./stores/appStore";
 import { TerminalView } from "./components/TerminalView";
@@ -44,6 +49,8 @@ import { DbConnModal } from "./components/DbConnModal";
 import { DbWorkspace } from "./components/DbWorkspace";
 import { DockerWorkspace } from "./components/DockerWorkspace";
 import { McpModal } from "./components/McpModal";
+import { LockScreen } from "./components/LockScreen";
+import { SecurityModal } from "./components/SecurityModal";
 
 export default function App() {
   const {
@@ -83,6 +90,15 @@ export default function App() {
   const [editingDb, setEditingDb] = useState<DbConnectionConfig | null>(null);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [mcpRunning, setMcpRunning] = useState(false);
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [vaultChecked, setVaultChecked] = useState(false);
+  const [vault, setVault] = useState<VaultStatus>({
+    password_enabled: false,
+    unlocked: true,
+    auto_lock_minutes: 0,
+    cooldown_secs: 0,
+  });
+  const lastActivityRef = useRef<number>(Date.now());
 
   const [sidebarMode, setSidebarMode] = useState<"hosts" | "monitor" | "db">(
     "hosts"
@@ -150,16 +166,75 @@ export default function App() {
       setGroups(g);
       setDbConns(d);
     } catch {
-      // 在纯浏览器预览模式下忽略 Tauri IPC 报错
+      // 在纯浏览器预览模式或未解锁时忽略 Tauri IPC 报错
     }
   }, [setHosts]);
 
   useEffect(() => {
+    vaultStatus()
+      .then((st) => {
+        setVault(st);
+        setVaultChecked(true);
+      })
+      .catch(() => {
+        setVaultChecked(true);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!vaultChecked || !vault.unlocked) return;
     refreshData();
     mcpGetState()
       .then((s) => setMcpRunning(s.running))
       .catch(() => {});
-  }, [refreshData]);
+  }, [vaultChecked, vault.unlocked, refreshData]);
+
+  const handleManualLock = useCallback(async () => {
+    try {
+      const next = await vaultLock();
+      closeAllTabs();
+      setHosts([]);
+      setGroups(["默认分组"]);
+      setDbConns([]);
+      setMcpRunning(false);
+      setSecurityModalOpen(false);
+      setMcpModalOpen(false);
+      setVault(next);
+    } catch {
+      // ignore if password not enabled
+    }
+  }, [closeAllTabs, setHosts]);
+
+  // 闲置自动锁定监听
+  useEffect(() => {
+    if (!vault.password_enabled || !vault.unlocked || vault.auto_lock_minutes <= 0) {
+      return;
+    }
+    lastActivityRef.current = Date.now();
+    const touch = () => {
+      lastActivityRef.current = Date.now();
+    };
+    const events: (keyof WindowEventMap)[] = [
+      "mousemove",
+      "mousedown",
+      "keydown",
+      "wheel",
+      "touchstart",
+    ];
+    events.forEach((ev) =>
+      window.addEventListener(ev, touch, { passive: true })
+    );
+    const limitMs = vault.auto_lock_minutes * 60_000;
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivityRef.current >= limitMs) {
+        handleManualLock();
+      }
+    }, 10_000);
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, touch));
+      window.clearInterval(timer);
+    };
+  }, [vault.password_enabled, vault.unlocked, vault.auto_lock_minutes, handleManualLock]);
 
   const activeTab = tabs.find((t) => t.tabId === activeTabId);
   const isFullWorkspaceTab =
@@ -267,6 +342,21 @@ export default function App() {
     setEditingDb(conn);
     setDbModalOpen(true);
   };
+
+  if (!vaultChecked) {
+    return <div className="h-screen w-screen bg-zinc-950" />;
+  }
+
+  if (!vault.unlocked) {
+    return (
+      <LockScreen
+        onUnlocked={(next) => {
+          lastActivityRef.current = Date.now();
+          setVault(next);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="flex h-screen w-screen bg-zinc-950 text-zinc-100">
@@ -428,6 +518,30 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            {vault.password_enabled && (
+              <button
+                onClick={handleManualLock}
+                title="立即锁定软件并清除内存密钥"
+                className="flex items-center gap-1 rounded-md bg-amber-500/15 px-2.5 py-1 text-xs text-amber-400 hover:bg-amber-500/25"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>锁定</span>
+              </button>
+            )}
+
+            <button
+              onClick={() => setSecurityModalOpen(true)}
+              title="数据加密与启动密码设置"
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
+                vault.password_enabled
+                  ? "bg-sky-500/15 text-sky-400 hover:bg-sky-500/25"
+                  : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>安全</span>
+            </button>
+
             <button
               onClick={() => setMcpModalOpen(true)}
               title="MCP Server 设置与权限管理"
@@ -617,6 +731,15 @@ export default function App() {
         <McpModal
           onClose={() => setMcpModalOpen(false)}
           onRunningChange={setMcpRunning}
+        />
+      )}
+
+      {securityModalOpen && (
+        <SecurityModal
+          status={vault}
+          onStatusChange={setVault}
+          onLockNow={handleManualLock}
+          onClose={() => setSecurityModalOpen(false)}
         />
       )}
 

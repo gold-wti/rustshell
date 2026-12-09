@@ -27,6 +27,10 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 aes-gcm = "0.10"
 argon2 = "0.5"
 rand = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+zeroize = { version = "1.8", features = ["derive"] }
 russh = "0.50"
 russh-sftp = "2"
 async-trait = "0.1"

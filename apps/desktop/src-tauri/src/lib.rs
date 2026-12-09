@@ -1,7 +1,9 @@
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use finalshell_core::{
-    crypto::Vault, Database, DbConnectionConfig, DbConnectionInput, HostConfig, HostInput,
+    Database, DbConnectionConfig, DbConnectionInput, HostConfig, HostInput, Vault, VaultStatus,
+    VaultStore,
 };
 use finalshell_db::{ColumnSchema, DbManager, QueryResult, TableInfo};
 use finalshell_mcp::{McpConfig, McpController, McpStateSnapshot};
@@ -15,26 +17,187 @@ use tauri::{
     Manager, State,
 };
 
-pub struct AppState {
+pub struct UnlockedServices {
+    pub vault: Vault,
     pub db: Arc<Database>,
     pub sessions: Arc<SessionManager>,
     pub db_manager: Arc<DbManager>,
     pub mcp: Arc<McpController>,
 }
 
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub vault_store: Arc<VaultStore>,
+    pub services: RwLock<Option<Arc<UnlockedServices>>>,
+}
+
+impl AppState {
+    fn is_unlocked(&self) -> bool {
+        self.services.read().unwrap().is_some()
+    }
+
+    fn require_unlocked(&self) -> Result<Arc<UnlockedServices>, String> {
+        self.services
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "VAULT_LOCKED".to_string())
+    }
+
+    fn boot_services(&self, vault: Vault) -> Result<Arc<UnlockedServices>, String> {
+        let db_path = self.data_dir.join("rustshell.db");
+        let db = Arc::new(Database::open(&db_path, vault.clone()).map_err(|e| e.to_string())?);
+        let sessions = Arc::new(SessionManager::new(Arc::clone(&db)));
+        let db_manager = Arc::new(DbManager::new());
+        let mcp = Arc::new(McpController::new(
+            self.data_dir.join("mcp_config.enc"),
+            Arc::clone(&db),
+            Arc::clone(&sessions),
+            Arc::clone(&db_manager),
+        ));
+        let svc = Arc::new(UnlockedServices {
+            vault,
+            db,
+            sessions,
+            db_manager,
+            mcp,
+        });
+        *self.services.write().unwrap() = Some(Arc::clone(&svc));
+        Ok(svc)
+    }
+}
+
+#[tauri::command]
+fn vault_status(state: State<'_, AppState>) -> VaultStatus {
+    state.vault_store.status(state.is_unlocked())
+}
+
+#[tauri::command]
+async fn vault_unlock(
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<VaultStatus, String> {
+    if state.is_unlocked() {
+        return Ok(state.vault_store.status(true));
+    }
+    let store = Arc::clone(&state.vault_store);
+    let vault = tokio::task::spawn_blocking(move || store.unlock_with_password(&password))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let svc = state.boot_services(vault)?;
+    let mcp_boot = Arc::clone(&svc.mcp);
+    tauri::async_runtime::spawn(async move {
+        mcp_boot.auto_start_if_enabled().await;
+    });
+    Ok(state.vault_store.status(true))
+}
+
+#[tauri::command]
+async fn vault_lock(state: State<'_, AppState>) -> Result<VaultStatus, String> {
+    let status = state.vault_store.status(state.is_unlocked());
+    if !status.password_enabled {
+        return Err("尚未开启启动密码，无法锁定".to_string());
+    }
+    let taken = state.services.write().unwrap().take();
+    if let Some(svc) = taken {
+        let _ = svc.mcp.stop().await;
+        drop(svc);
+    }
+    Ok(state.vault_store.status(false))
+}
+
+#[tauri::command]
+async fn vault_enable_password(
+    state: State<'_, AppState>,
+    new_password: String,
+) -> Result<VaultStatus, String> {
+    let svc = state.require_unlocked()?;
+    let store = Arc::clone(&state.vault_store);
+    let vault = svc.vault.clone();
+    tokio::task::spawn_blocking(move || store.enable_password(&vault, &new_password))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(state.vault_store.status(true))
+}
+
+#[tauri::command]
+async fn vault_change_password(
+    state: State<'_, AppState>,
+    old_password: String,
+    new_password: String,
+) -> Result<VaultStatus, String> {
+    let _ = state.require_unlocked()?;
+    let store = Arc::clone(&state.vault_store);
+    tokio::task::spawn_blocking(move || store.change_password(&old_password, &new_password))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(state.vault_store.status(true))
+}
+
+#[tauri::command]
+async fn vault_disable_password(
+    state: State<'_, AppState>,
+    current_password: String,
+) -> Result<VaultStatus, String> {
+    let _ = state.require_unlocked()?;
+    let store = Arc::clone(&state.vault_store);
+    tokio::task::spawn_blocking(move || store.disable_password(&current_password))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(state.vault_store.status(true))
+}
+
+#[tauri::command]
+fn vault_set_auto_lock(
+    state: State<'_, AppState>,
+    minutes: u32,
+) -> Result<VaultStatus, String> {
+    let _ = state.require_unlocked()?;
+    state
+        .vault_store
+        .set_auto_lock_minutes(minutes)
+        .map_err(|e| e.to_string())?;
+    Ok(state.vault_store.status(true))
+}
+
+#[tauri::command]
+async fn vault_reset_all(state: State<'_, AppState>) -> Result<VaultStatus, String> {
+    let taken = state.services.write().unwrap().take();
+    if let Some(svc) = taken {
+        let _ = svc.mcp.stop().await;
+        drop(svc);
+    }
+    state
+        .vault_store
+        .wipe_all_data()
+        .map_err(|e| e.to_string())?;
+    if let Some(vault) = state
+        .vault_store
+        .try_auto_unlock()
+        .map_err(|e| e.to_string())?
+    {
+        let _ = state.boot_services(vault)?;
+    }
+    Ok(state.vault_store.status(state.is_unlocked()))
+}
+
 #[tauri::command]
 fn host_list(state: State<'_, AppState>) -> Result<Vec<HostConfig>, String> {
-    state.db.list_hosts().map_err(|e| e.to_string())
+    state.require_unlocked()?.db.list_hosts().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn host_save(state: State<'_, AppState>, input: HostInput) -> Result<HostConfig, String> {
-    state.db.save_host(input).map_err(|e| e.to_string())
+    state.require_unlocked()?.db.save_host(input).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn host_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.db.delete_host(&id).map_err(|e| e.to_string())
+    state.require_unlocked()?.db.delete_host(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -43,7 +206,7 @@ fn host_clear_fingerprint(
     host: String,
     port: u16,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .db
         .clear_host_fingerprint(&host, port)
         .map_err(|e| e.to_string())
@@ -51,12 +214,12 @@ fn host_clear_fingerprint(
 
 #[tauri::command]
 fn group_list(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    state.db.list_groups().map_err(|e| e.to_string())
+    state.require_unlocked()?.db.list_groups().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn group_create(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    state.db.create_group(&name).map_err(|e| e.to_string())
+    state.require_unlocked()?.db.create_group(&name).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -65,7 +228,7 @@ fn group_rename(
     old_name: String,
     new_name: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .db
         .rename_group(&old_name, &new_name)
         .map_err(|e| e.to_string())
@@ -73,7 +236,7 @@ fn group_rename(
 
 #[tauri::command]
 fn group_delete(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    state.db.delete_group(&name).map_err(|e| e.to_string())
+    state.require_unlocked()?.db.delete_group(&name).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -82,7 +245,7 @@ fn host_move_group(
     host_id: String,
     group_name: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .db
         .move_host_group(&host_id, &group_name)
         .map_err(|e| e.to_string())
@@ -96,12 +259,12 @@ async fn ssh_connect(
     rows: u32,
     on_data: Channel<InvokeResponseBody>,
 ) -> Result<String, String> {
-    let (host, secret) = state
+    let (host, secret) = state.require_unlocked()?
         .db
         .get_host_with_secret(&host_id)
         .map_err(|e| e.to_string())?;
 
-    state
+    state.require_unlocked()?
         .sessions
         .connect_pty(&host, secret, cols, rows, move |chunk| {
             let _ = on_data.send(InvokeResponseBody::Raw(chunk));
@@ -116,7 +279,7 @@ async fn ssh_write(
     session_id: String,
     data: Vec<u8>,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .write(&session_id, data)
         .await
@@ -130,7 +293,7 @@ async fn ssh_resize(
     cols: u32,
     rows: u32,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .resize(&session_id, cols, rows)
         .await
@@ -139,7 +302,7 @@ async fn ssh_resize(
 
 #[tauri::command]
 async fn ssh_disconnect(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .disconnect(&session_id)
         .await
@@ -152,7 +315,7 @@ async fn sftp_list_dir(
     session_id: String,
     path: String,
 ) -> Result<SftpDirListing, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_list_dir(&session_id, &path)
         .await
@@ -167,7 +330,7 @@ async fn sftp_upload(
     remote_path: String,
     on_progress: Channel<TransferProgress>,
 ) -> Result<u64, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_upload(&session_id, &local_path, &remote_path, move |p| {
             let _ = on_progress.send(p);
@@ -184,7 +347,7 @@ async fn sftp_download(
     local_path: String,
     on_progress: Channel<TransferProgress>,
 ) -> Result<u64, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_download(&session_id, &remote_path, &local_path, move |p| {
             let _ = on_progress.send(p);
@@ -199,7 +362,7 @@ async fn sftp_mkdir(
     session_id: String,
     path: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_mkdir(&session_id, &path)
         .await
@@ -213,7 +376,7 @@ async fn sftp_delete(
     path: String,
     is_dir: bool,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_delete(&session_id, &path, is_dir)
         .await
@@ -227,7 +390,7 @@ async fn sftp_rename(
     old_path: String,
     new_path: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_rename(&session_id, &old_path, &new_path)
         .await
@@ -240,7 +403,7 @@ async fn sftp_create_file(
     session_id: String,
     path: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_create_file(&session_id, &path)
         .await
@@ -253,7 +416,7 @@ async fn sftp_read_text(
     session_id: String,
     path: String,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_read_text(&session_id, &path)
         .await
@@ -267,7 +430,7 @@ async fn sftp_write_text(
     path: String,
     content: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_write_text(&session_id, &path, &content)
         .await
@@ -282,7 +445,7 @@ async fn sftp_chmod(
     mode: String,
     recursive: bool,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_chmod(&session_id, &path, &mode, recursive)
         .await
@@ -295,7 +458,7 @@ async fn sftp_fast_delete(
     session_id: String,
     path: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_fast_delete(&session_id, &path)
         .await
@@ -309,7 +472,7 @@ async fn sftp_pack_upload(
     local_path: String,
     remote_dir: String,
 ) -> Result<u64, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_pack_upload(&session_id, &local_path, &remote_dir)
         .await
@@ -323,7 +486,7 @@ async fn sftp_pack_download(
     remote_path: String,
     local_dir: String,
 ) -> Result<u64, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sftp_pack_download(&session_id, &remote_path, &local_dir)
         .await
@@ -335,7 +498,7 @@ async fn monitor_sample(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<ServerMetrics, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .sample_metrics(&session_id)
         .await
@@ -347,7 +510,7 @@ async fn monitor_system_info(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<SystemInfo, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .system_info(&session_id)
         .await
@@ -359,7 +522,7 @@ async fn ops_docker_list(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<DockerListResult, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .ops_docker_list(&session_id)
         .await
@@ -373,7 +536,7 @@ async fn ops_docker_action(
     container_id: String,
     action: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .ops_docker_action(&session_id, &container_id, &action)
         .await
@@ -389,7 +552,7 @@ async fn ops_docker_exec_tab(
     rows: u32,
     on_data: Channel<InvokeResponseBody>,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .open_container_pty(&parent_session_id, &container_id, cols, rows, move |chunk| {
             let _ = on_data.send(InvokeResponseBody::Raw(chunk));
@@ -403,7 +566,7 @@ async fn docker_stats(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<DockerContainerStat>, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_stats(&session_id)
         .await
@@ -419,7 +582,7 @@ async fn docker_batch_action(
     force: bool,
     remove_volumes: bool,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_batch_action(&session_id, &ids, &action, force, remove_volumes)
         .await
@@ -432,7 +595,7 @@ async fn docker_inspect(
     session_id: String,
     container_id: String,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_inspect(&session_id, &container_id)
         .await
@@ -445,7 +608,7 @@ async fn docker_run(
     session_id: String,
     input: DockerRunInput,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_run(&session_id, &input)
         .await
@@ -457,7 +620,7 @@ async fn docker_prune_containers(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_prune_containers(&session_id)
         .await
@@ -469,7 +632,7 @@ async fn docker_list_images(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<DockerImage>, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_list_images(&session_id)
         .await
@@ -482,7 +645,7 @@ async fn docker_pull_image(
     session_id: String,
     image: String,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_pull_image(&session_id, &image)
         .await
@@ -496,7 +659,7 @@ async fn docker_remove_image(
     image_id: String,
     force: bool,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_remove_image(&session_id, &image_id, force)
         .await
@@ -508,7 +671,7 @@ async fn docker_prune_images(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_prune_images(&session_id)
         .await
@@ -520,7 +683,7 @@ async fn docker_list_compose(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<DockerComposeListResult, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_list_compose(&session_id)
         .await
@@ -534,7 +697,7 @@ async fn docker_compose_action(
     config_file: String,
     action: String,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_compose_action(&session_id, &config_file, &action)
         .await
@@ -546,7 +709,7 @@ async fn docker_list_networks(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<DockerNetwork>, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_list_networks(&session_id)
         .await
@@ -560,7 +723,7 @@ async fn docker_create_network(
     name: String,
     driver: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_create_network(&session_id, &name, &driver)
         .await
@@ -573,7 +736,7 @@ async fn docker_remove_network(
     session_id: String,
     id: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_remove_network(&session_id, &id)
         .await
@@ -585,7 +748,7 @@ async fn docker_prune_networks(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_prune_networks(&session_id)
         .await
@@ -597,7 +760,7 @@ async fn docker_list_volumes(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<DockerVolume>, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_list_volumes(&session_id)
         .await
@@ -610,7 +773,7 @@ async fn docker_create_volume(
     session_id: String,
     name: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_create_volume(&session_id, &name)
         .await
@@ -623,7 +786,7 @@ async fn docker_remove_volume(
     session_id: String,
     name: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_remove_volume(&session_id, &name)
         .await
@@ -635,7 +798,7 @@ async fn docker_prune_volumes(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_prune_volumes(&session_id)
         .await
@@ -647,7 +810,7 @@ async fn docker_overview(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<DockerOverview, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_overview(&session_id)
         .await
@@ -661,7 +824,7 @@ async fn docker_rename(
     container_id: String,
     new_name: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_rename(&session_id, &container_id, &new_name)
         .await
@@ -674,7 +837,7 @@ async fn docker_ensure_dir(
     session_id: String,
     path: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_ensure_dir(&session_id, &path)
         .await
@@ -686,7 +849,7 @@ async fn docker_restart_daemon(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .docker_restart_daemon(&session_id)
         .await
@@ -698,7 +861,7 @@ async fn ops_systemd_list(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<SystemdListResult, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .ops_systemd_list(&session_id)
         .await
@@ -712,7 +875,7 @@ async fn ops_systemd_action(
     unit: String,
     action: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .ops_systemd_action(&session_id, &unit, &action)
         .await
@@ -729,7 +892,7 @@ async fn ops_log_stream_start(
     timestamps: Option<bool>,
     on_chunk: Channel<String>,
 ) -> Result<String, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .start_log_stream(
             &session_id,
@@ -747,7 +910,7 @@ async fn ops_log_stream_start(
 
 #[tauri::command]
 async fn ops_log_stream_stop(state: State<'_, AppState>, stream_id: String) -> Result<(), String> {
-    state.sessions.stop_log_stream(&stream_id).await;
+    state.require_unlocked()?.sessions.stop_log_stream(&stream_id).await;
     Ok(())
 }
 
@@ -756,7 +919,7 @@ async fn ops_cron_list(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<CrontabResult, String> {
-    state
+    state.require_unlocked()?
         .sessions
         .ops_cron_list(&session_id)
         .await
@@ -769,7 +932,7 @@ async fn ops_cron_save(
     session_id: String,
     content: String,
 ) -> Result<(), String> {
-    state
+    state.require_unlocked()?
         .sessions
         .ops_cron_save(&session_id, &content)
         .await
@@ -778,7 +941,7 @@ async fn ops_cron_save(
 
 #[tauri::command]
 fn db_conn_list(state: State<'_, AppState>) -> Result<Vec<DbConnectionConfig>, String> {
-    state.db.list_db_connections().map_err(|e| e.to_string())
+    state.require_unlocked()?.db.list_db_connections().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -786,28 +949,28 @@ fn db_conn_save(
     state: State<'_, AppState>,
     input: DbConnectionInput,
 ) -> Result<DbConnectionConfig, String> {
-    state.db.save_db_connection(input).map_err(|e| e.to_string())
+    state.require_unlocked()?.db.save_db_connection(input).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn db_conn_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.db.delete_db_connection(&id).map_err(|e| e.to_string())
+    state.require_unlocked()?.db.delete_db_connection(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn db_connect(state: State<'_, AppState>, conn_id: String) -> Result<String, String> {
-    let (cfg, password) = state
+    let (cfg, password) = state.require_unlocked()?
         .db
         .get_db_connection_with_secret(&conn_id)
         .map_err(|e| e.to_string())?;
 
     // 如绑定了 SSH 主机，自动拉起（或复用）SSH 本地端口转发隧道
     let tunnel = if let Some(ssh_host_id) = cfg.ssh_host_id.as_deref() {
-        let (ssh_host, ssh_secret) = state
+        let (ssh_host, ssh_secret) = state.require_unlocked()?
             .db
             .get_host_with_secret(ssh_host_id)
             .map_err(|e| format!("读取 SSH 隧道主机失败: {e}"))?;
-        let t = state
+        let t = state.require_unlocked()?
             .sessions
             .open_local_tunnel(&ssh_host, ssh_secret, &cfg.host, cfg.port)
             .await
@@ -817,7 +980,7 @@ async fn db_connect(state: State<'_, AppState>, conn_id: String) -> Result<Strin
         None
     };
 
-    state
+    state.require_unlocked()?
         .db_manager
         .connect(&cfg, password, tunnel)
         .await
@@ -826,7 +989,7 @@ async fn db_connect(state: State<'_, AppState>, conn_id: String) -> Result<Strin
 
 #[tauri::command]
 async fn db_disconnect(state: State<'_, AppState>, db_session_id: String) -> Result<(), String> {
-    state.db_manager.disconnect(&db_session_id).await;
+    state.require_unlocked()?.db_manager.disconnect(&db_session_id).await;
     Ok(())
 }
 
@@ -835,7 +998,7 @@ async fn db_list_databases(
     state: State<'_, AppState>,
     db_session_id: String,
 ) -> Result<Vec<String>, String> {
-    state
+    state.require_unlocked()?
         .db_manager
         .list_databases(&db_session_id)
         .await
@@ -848,7 +1011,7 @@ async fn db_list_tables(
     db_session_id: String,
     database: String,
 ) -> Result<Vec<TableInfo>, String> {
-    state
+    state.require_unlocked()?
         .db_manager
         .list_tables(&db_session_id, &database)
         .await
@@ -862,7 +1025,7 @@ async fn db_table_schema(
     database: String,
     table: String,
 ) -> Result<Vec<ColumnSchema>, String> {
-    state
+    state.require_unlocked()?
         .db_manager
         .table_schema(&db_session_id, &database, &table)
         .await
@@ -876,7 +1039,7 @@ async fn db_execute_sql(
     database: Option<String>,
     sql: String,
 ) -> Result<QueryResult, String> {
-    state
+    state.require_unlocked()?
         .db_manager
         .execute_sql(&db_session_id, database.as_deref(), &sql)
         .await
@@ -885,7 +1048,7 @@ async fn db_execute_sql(
 
 #[tauri::command]
 async fn mcp_get_state(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
-    Ok(state.mcp.snapshot().await)
+    Ok(state.require_unlocked()?.mcp.snapshot().await)
 }
 
 #[tauri::command]
@@ -893,7 +1056,7 @@ async fn mcp_update_config(
     state: State<'_, AppState>,
     config: McpConfig,
 ) -> Result<McpStateSnapshot, String> {
-    state
+    state.require_unlocked()?
         .mcp
         .update_config(config)
         .await
@@ -902,18 +1065,18 @@ async fn mcp_update_config(
 
 #[tauri::command]
 async fn mcp_start(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
-    state.mcp.start().await.map_err(|e| e.to_string())
+    state.require_unlocked()?.mcp.start().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn mcp_stop(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
-    Ok(state.mcp.stop().await)
+    Ok(state.require_unlocked()?.mcp.stop().await)
 }
 
 #[tauri::command]
 async fn mcp_clear_logs(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
-    state.mcp.clear_logs().await;
-    Ok(state.mcp.snapshot().await)
+    state.require_unlocked()?.mcp.clear_logs().await;
+    Ok(state.require_unlocked()?.mcp.snapshot().await)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -922,40 +1085,34 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
-            let db_path = data_dir.join("rustshell.db");
-            let key_path = data_dir.join("vault.key");
+            let vault_store = Arc::new(VaultStore::new(&data_dir));
+            let app_state = AppState {
+                data_dir,
+                vault_store: Arc::clone(&vault_store),
+                services: RwLock::new(None),
+            };
 
-            // 每机随机 32 字节密钥（0600 权限），并自动无缝迁移旧版固定密钥加密的历史凭据
-            let vault = Vault::load_or_create_keyfile(&key_path).map_err(|e| e.to_string())?;
-            let db = Arc::new(Database::open(&db_path, vault).map_err(|e| e.to_string())?);
-            if let Ok(legacy) =
-                Vault::from_passphrase("rustshell-local-mvp-key", b"rustshell-salt-v1")
-            {
-                let _ = db.migrate_legacy_vault(&legacy);
+            // 若未开启启动密码则自动无感解锁；若已开启启动密码则保持 Locked，等待前端密码解锁后再初始化数据库与 MCP
+            if let Some(vault) = vault_store.try_auto_unlock().map_err(|e| e.to_string())? {
+                let svc = app_state.boot_services(vault)?;
+                let mcp_boot = Arc::clone(&svc.mcp);
+                tauri::async_runtime::spawn(async move {
+                    mcp_boot.auto_start_if_enabled().await;
+                });
             }
 
-            let sessions = Arc::new(SessionManager::new(Arc::clone(&db)));
-            let db_manager = Arc::new(DbManager::new());
-            let mcp = Arc::new(McpController::new(
-                data_dir.join("mcp_config.json"),
-                Arc::clone(&db),
-                Arc::clone(&sessions),
-                Arc::clone(&db_manager),
-            ));
-            let mcp_boot = Arc::clone(&mcp);
-            tauri::async_runtime::spawn(async move {
-                mcp_boot.auto_start_if_enabled().await;
-            });
-
-            app.manage(AppState {
-                db,
-                sessions,
-                db_manager,
-                mcp,
-            });
+            app.manage(app_state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            vault_status,
+            vault_unlock,
+            vault_lock,
+            vault_enable_password,
+            vault_change_password,
+            vault_disable_password,
+            vault_set_auto_lock,
+            vault_reset_all,
             host_list,
             host_save,
             host_delete,

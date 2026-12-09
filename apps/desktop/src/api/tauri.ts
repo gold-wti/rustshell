@@ -1,5 +1,54 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+export interface VaultStatus {
+  password_enabled: boolean;
+  unlocked: boolean;
+  auto_lock_minutes: number;
+  cooldown_secs: number;
+}
+
+export async function vaultStatus(): Promise<VaultStatus> {
+  return invoke<VaultStatus>("vault_status");
+}
+
+export async function vaultUnlock(password: string): Promise<VaultStatus> {
+  return invoke<VaultStatus>("vault_unlock", { password });
+}
+
+export async function vaultLock(): Promise<VaultStatus> {
+  return invoke<VaultStatus>("vault_lock");
+}
+
+export async function vaultEnablePassword(
+  newPassword: string
+): Promise<VaultStatus> {
+  return invoke<VaultStatus>("vault_enable_password", { newPassword });
+}
+
+export async function vaultChangePassword(
+  oldPassword: string,
+  newPassword: string
+): Promise<VaultStatus> {
+  return invoke<VaultStatus>("vault_change_password", {
+    oldPassword,
+    newPassword,
+  });
+}
+
+export async function vaultDisablePassword(
+  currentPassword: string
+): Promise<VaultStatus> {
+  return invoke<VaultStatus>("vault_disable_password", { currentPassword });
+}
+
+export async function vaultSetAutoLock(minutes: number): Promise<VaultStatus> {
+  return invoke<VaultStatus>("vault_set_auto_lock", { minutes });
+}
+
+export async function vaultResetAll(): Promise<VaultStatus> {
+  return invoke<VaultStatus>("vault_reset_all");
+}
+
 export type AuthType = "password" | "key";
 export type TransportMode = "direct" | "proxy" | "quic_accel" | "kcp_fec_accel";
 

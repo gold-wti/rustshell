@@ -12,7 +12,10 @@ use axum::{
     Json, Router,
 };
 use dashmap::DashMap;
-use finalshell_core::{Database, DbConnectionConfig, HostConfig};
+use finalshell_core::{
+    crypto::{secure_remove_file, write_secret_file, Vault},
+    Database, DbConnectionConfig, HostConfig,
+};
 use finalshell_db::DbManager;
 use finalshell_ssh::{sftp::shell_quote, SessionManager};
 use serde::{Deserialize, Serialize};
@@ -140,8 +143,8 @@ impl McpController {
         sessions: Arc<SessionManager>,
         db_manager: Arc<DbManager>,
     ) -> Self {
-        let cfg = load_config(&config_path).unwrap_or_default();
-        let _ = save_config(&config_path, &cfg);
+        let cfg = load_config(&config_path, db.vault()).unwrap_or_default();
+        let _ = save_config(&config_path, db.vault(), &cfg);
         Self {
             config_path,
             runtime: Arc::new(McpRuntime {
@@ -189,7 +192,7 @@ impl McpController {
         let was_running = self.running_port.read().await.is_some();
 
         *self.runtime.config.write().await = next.clone();
-        save_config(&self.config_path, &next)?;
+        save_config(&self.config_path, self.runtime.db.vault(), &next)?;
 
         if next.enabled && !was_running {
             self.start().await?;
@@ -219,7 +222,7 @@ impl McpController {
         {
             let mut cfg = self.runtime.config.write().await;
             cfg.enabled = true;
-            let _ = save_config(&self.config_path, &cfg);
+            let _ = save_config(&self.config_path, self.runtime.db.vault(), &cfg);
         }
 
         let app = Router::new()
@@ -247,7 +250,7 @@ impl McpController {
         {
             let mut cfg = self.runtime.config.write().await;
             cfg.enabled = false;
-            let _ = save_config(&self.config_path, &cfg);
+            let _ = save_config(&self.config_path, self.runtime.db.vault(), &cfg);
         }
         self.snapshot().await
     }
@@ -257,23 +260,30 @@ impl McpController {
     }
 }
 
-fn load_config(path: &PathBuf) -> Result<McpConfig> {
-    let text = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&text)?)
+const MCP_CONFIG_AAD: &[u8] = b"rustshell-mcp-config-v1";
+
+fn load_config(enc_path: &PathBuf, vault: &Vault) -> Result<McpConfig> {
+    if enc_path.exists() {
+        let blob = std::fs::read(enc_path)?;
+        let plain = vault.decrypt_with_aad(&blob, MCP_CONFIG_AAD)?;
+        return Ok(serde_json::from_slice(&plain)?);
+    }
+    // 兼容迁移旧版明文 mcp_config.json -> mcp_config.enc 并安全擦除明文文件
+    let legacy_path = enc_path.with_extension("json");
+    if legacy_path.exists() {
+        let text = std::fs::read_to_string(&legacy_path)?;
+        let cfg: McpConfig = serde_json::from_str(&text)?;
+        let _ = save_config(enc_path, vault, &cfg);
+        secure_remove_file(&legacy_path);
+        return Ok(cfg);
+    }
+    Err(anyhow!("mcp config not found"))
 }
 
-fn save_config(path: &PathBuf, cfg: &McpConfig) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let text = serde_json::to_string_pretty(cfg)?;
-    std::fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+fn save_config(enc_path: &PathBuf, vault: &Vault, cfg: &McpConfig) -> Result<()> {
+    let bytes = serde_json::to_vec(cfg)?;
+    let enc = vault.encrypt_with_aad(&bytes, MCP_CONFIG_AAD)?;
+    write_secret_file(enc_path, &enc)
 }
 
 fn now_ms() -> u64 {

@@ -66,13 +66,19 @@
             ├── DbSidebar.tsx            # 数据库连接列表与右键菜单
             ├── DbConnModal.tsx          # 新建/编辑数据库连接（支持选择 SSH 隧道主机）
             ├── DbWorkspace.tsx          # 独立数据库工作区 Tab（库表树 + SQL 编辑器 + 分页/结构/导出）
-            └── McpModal.tsx             # 内置 MCP Server 启停、权限档位/细粒度勾选、JSON 复制与审计日志
+            ├── McpModal.tsx             # 内置 MCP Server 启停、权限档位/细粒度勾选、JSON 复制与审计日志
+            ├── LockScreen.tsx           # 启动密码解锁屏（Argon2id 验证、防暴力冷却、清空重置确认）
+            └── SecurityModal.tsx        # 数据加密与启动锁管理（开关密码、改密、闲置自动锁定、立即锁定）
 ```
 
 ---
 
 ## 3. 已完成功能清单
 
+- **全量数据加密 & 启动密码锁（信封加密 DEK + KEK）**：
+  - 所有本地业务数据（主机名、IP、端口、用户名、密码/私钥、分组名、SSH 指纹、数据库连接、MCP Token）全部采用 **AES-256-GCM（带 AAD）整行加密**落盘，`known_hosts` / `host_groups` 使用 **HMAC-SHA256 盲索引**，旧版明文库自动原子迁移并彻底清除历史明文页面与 WAL 残留。
+  - 顶栏「安全」入口支持**随时开启 / 修改 / 关闭启动密码**（Argon2id 64MiB 派生 KEK 包装 32B DEK，开启后安全覆写删除磁盘 `vault.key`；无密码无法解密任何数据）。
+  - 后端强门禁：未解锁时 `Database` 与 `MCP Server` 均不启动，所有业务 IPC 一律拦截；支持顶栏**一键手动锁定**、**闲置 5/15/30/60 分钟自动锁定**、连续输错防暴力冷却与「输入 RESET 清空重置」。
 - **内置 MCP Server（供 AI 客户端调用）**：
   - 本地 Streamable HTTP 服务（默认 `http://127.0.0.1:17920/mcp` + Bearer Token），共享桌面端 SSH / DB 连接池，绝不暴露原始密码/私钥。
   - 桌面端右上角 `MCP` 窗口支持：**一键启停**、端口与 Token 管理、**「只读模式 / 所有权限」两档预设** + **8 项细粒度权限复选框实时生效**、一键复制 AI 客户端接入 JSON、实时 AI 调用审计日志。
