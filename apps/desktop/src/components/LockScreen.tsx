@@ -68,7 +68,7 @@ export function LockScreen({ onUnlocked }: Props) {
             RustShell 已锁定
           </h1>
           <p className="mt-1 text-xs text-zinc-400">
-            本地主机、凭据、SSH 指纹与数据库配置均已全量加密，请输入启动密码解锁
+            本地主机、凭据、SSH 指纹与 MCP 配置均已全量加密，请输入启动密码解锁
           </p>
         </div>
 
@@ -140,7 +140,7 @@ export function LockScreen({ onUnlocked }: Props) {
               <span>危险操作：清空所有本地数据</span>
             </div>
             <p className="mt-2 leading-relaxed text-zinc-400">
-              由于采用端到端信封加密，软件不保存明文密码，忘记密码后无法找回任何数据。重置将永久删除所有主机配置、密钥、SSH 指纹、数据库连接与 MCP 配置。
+              由于采用端到端信封加密，软件不保存明文密码，忘记密码后无法找回任何数据。重置将永久删除所有主机配置、密钥、SSH 指纹与 MCP 配置。
             </p>
             <div className="mt-3">
               <label className="mb-1 block text-zinc-400">

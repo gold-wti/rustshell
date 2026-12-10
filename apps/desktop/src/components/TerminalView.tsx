@@ -15,7 +15,6 @@ import {
 import {
   connectSsh,
   disconnectSsh,
-  opsDockerExecTab,
   resizeSsh,
   writeSsh,
 } from "../api/tauri";
@@ -99,12 +98,22 @@ export function TerminalView({ tab, active }: Props) {
       }
     });
 
-    const resizeObserver = new ResizeObserver(() => {
+    let lastCols = term.cols;
+    let lastRows = term.rows;
+    const syncFit = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 20 || rect.height < 20) return;
       fit.fit();
       const sid = sessionIdRef.current;
-      if (sid) {
+      if (sid && (term.cols !== lastCols || term.rows !== lastRows)) {
+        lastCols = term.cols;
+        lastRows = term.rows;
         resizeSsh(sid, term.cols, term.rows).catch(() => {});
       }
+    };
+
+    const resizeObserver = new ResizeObserver(() => {
+      syncFit();
     });
     resizeObserver.observe(el);
 
@@ -132,28 +141,20 @@ export function TerminalView({ tab, active }: Props) {
     let cancelled = false;
     if (tab.reconnectNonce > 0) {
       term.writeln("\r\n\x1b[36m正在重新连接...\x1b[0m");
-    } else if (tab.kind === "docker") {
-      term.writeln(
-        `\x1b[36mEntering container ${tab.title} (${tab.containerId})...\x1b[0m`
-      );
     } else {
       term.writeln(
         `\x1b[36mConnecting to ${host.username}@${host.host}:${host.port}...\x1b[0m`
       );
     }
 
-    const connectPromise =
-      tab.kind === "docker" && tab.parentSessionId && tab.containerId
-        ? opsDockerExecTab(
-            tab.parentSessionId,
-            tab.containerId,
-            term.cols,
-            term.rows,
-            (chunk) => term.write(chunk)
-          )
-        : connectSsh(host.id, term.cols, term.rows, (chunk) => {
-            term.write(chunk);
-          });
+    const connectPromise = connectSsh(
+      host.id,
+      term.cols,
+      term.rows,
+      (chunk) => {
+        term.write(chunk);
+      }
+    );
 
     connectPromise
       .then((sid) => {
@@ -179,16 +180,7 @@ export function TerminalView({ tab, active }: Props) {
         disconnectSsh(sid).catch(() => {});
       }
     };
-  }, [
-    tab.tabId,
-    tab.kind,
-    tab.title,
-    tab.parentSessionId,
-    tab.containerId,
-    tab.host,
-    tab.reconnectNonce,
-    updateTab,
-  ]);
+  }, [tab.tabId, tab.host, tab.reconnectNonce, updateTab]);
 
   // 3. 手动点击「断开」时关闭底层会话但保留终端显示
   useEffect(() => {
@@ -203,8 +195,14 @@ export function TerminalView({ tab, active }: Props) {
   }, [tab.status]);
 
   useEffect(() => {
-    if (active && fitRef.current) {
-      requestAnimationFrame(() => fitRef.current?.fit());
+    if (active) {
+      requestAnimationFrame(() => {
+        const el = containerRef.current;
+        if (el && el.clientWidth >= 20 && el.clientHeight >= 20) {
+          fitRef.current?.fit();
+        }
+        termRef.current?.focus();
+      });
     }
   }, [active]);
 
@@ -251,7 +249,11 @@ export function TerminalView({ tab, active }: Props) {
 
   return (
     <div
-      className={`relative h-full w-full ${active ? "block" : "hidden"}`}
+      className={`absolute inset-0 h-full w-full ${
+        active
+          ? "visible z-10 opacity-100"
+          : "invisible pointer-events-none z-0 opacity-0"
+      }`}
       onContextMenu={(e) => {
         e.preventDefault();
         setCtxMenu({

@@ -2,23 +2,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use finalshell_core::{
-    crypto::Zeroizing, Database, DbConnectionConfig, DbConnectionInput, HostConfig, HostInput,
-    Vault, VaultStatus, VaultStore,
+    crypto::Zeroizing, Database, HostConfig, HostInput, Vault, VaultStatus, VaultStore,
 };
-use finalshell_db::{ColumnSchema, DbManager, QueryResult, TableInfo};
 use finalshell_license::{
     compute_machine_id, configured_policy_url, configured_public_key_b64, Feature, LicenseManager,
     LicenseStatus, SignedPolicy,
 };
 use finalshell_mcp::{McpConfig, McpController, McpStateSnapshot};
 use finalshell_ssh::{
-    CrontabResult, DockerComposeListResult, DockerContainerStat, DockerImage, DockerListResult,
-    DockerNetwork, DockerOverview, DockerRunInput, DockerVolume, ServerMetrics, SessionManager,
-    SftpDirListing, SystemInfo, SystemdListResult, TransferProgress,
+    ServerMetrics, SessionManager, SftpDirListing, SystemInfo, TransferProgress,
 };
 use tauri::{
     ipc::{Channel, InvokeResponseBody},
-    Manager, State,
+    Emitter, Manager, State,
 };
 
 const META_LICENSE_CERT: &str = "license_cert";
@@ -30,11 +26,11 @@ pub struct UnlockedServices {
     pub db: Arc<Database>,
     pub license: Arc<LicenseManager>,
     pub sessions: Arc<SessionManager>,
-    pub db_manager: Arc<DbManager>,
     pub mcp: Arc<McpController>,
 }
 
 pub struct AppState {
+    pub app_handle: tauri::AppHandle,
     pub data_dir: PathBuf,
     pub vault_store: Arc<VaultStore>,
     pub services: RwLock<Option<Arc<UnlockedServices>>>,
@@ -87,19 +83,27 @@ impl AppState {
         let _ = db.set_meta(META_LAST_SEEN_AT, &seen.to_string());
 
         let sessions = Arc::new(SessionManager::new(Arc::clone(&db)));
-        let db_manager = Arc::new(DbManager::new());
         let mcp = Arc::new(McpController::new(
             self.data_dir.join("mcp_config.enc"),
             Arc::clone(&db),
             Arc::clone(&sessions),
-            Arc::clone(&db_manager),
         ));
+        {
+            let mcp_cb = Arc::clone(&mcp);
+            let handle = self.app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                mcp_cb
+                    .set_on_change(move || {
+                        let _ = handle.emit("mcp-updated", ());
+                    })
+                    .await;
+            });
+        }
         let svc = Arc::new(UnlockedServices {
             vault,
             db,
             license,
             sessions,
-            db_manager,
             mcp,
         });
         *self.services.write().unwrap() = Some(Arc::clone(&svc));
@@ -156,7 +160,6 @@ async fn vault_lock(state: State<'_, AppState>) -> Result<VaultStatus, String> {
     let taken = state.services.write().unwrap().take();
     if let Some(svc) = taken {
         let _ = svc.mcp.stop().await;
-        svc.db_manager.disconnect_all().await;
         svc.sessions.disconnect_all().await;
         drop(svc);
     }
@@ -229,7 +232,6 @@ async fn vault_reset_all(state: State<'_, AppState>) -> Result<VaultStatus, Stri
     let taken = state.services.write().unwrap().take();
     if let Some(svc) = taken {
         let _ = svc.mcp.stop().await;
-        svc.db_manager.disconnect_all().await;
         svc.sessions.disconnect_all().await;
         drop(svc);
     }
@@ -310,6 +312,19 @@ fn host_move_group(
     state.require_unlocked()?
         .db
         .move_host_group(&host_id, &group_name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn host_update_notes(
+    state: State<'_, AppState>,
+    host_id: String,
+    notes: Option<String>,
+) -> Result<HostConfig, String> {
+    state
+        .require_unlocked()?
+        .db
+        .update_host_notes(&host_id, notes)
         .map_err(|e| e.to_string())
 }
 
@@ -582,569 +597,6 @@ async fn monitor_system_info(
 }
 
 #[tauri::command]
-async fn ops_docker_list(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<DockerListResult, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .ops_docker_list(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ops_docker_action(
-    state: State<'_, AppState>,
-    session_id: String,
-    container_id: String,
-    action: String,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .ops_docker_action(&session_id, &container_id, &action)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ops_docker_exec_tab(
-    state: State<'_, AppState>,
-    parent_session_id: String,
-    container_id: String,
-    cols: u32,
-    rows: u32,
-    on_data: Channel<InvokeResponseBody>,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .open_container_pty(&parent_session_id, &container_id, cols, rows, move |chunk| {
-            let _ = on_data.send(InvokeResponseBody::Raw(chunk));
-        })
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_stats(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<Vec<DockerContainerStat>, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_stats(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_batch_action(
-    state: State<'_, AppState>,
-    session_id: String,
-    ids: Vec<String>,
-    action: String,
-    force: bool,
-    remove_volumes: bool,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_batch_action(&session_id, &ids, &action, force, remove_volumes)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_inspect(
-    state: State<'_, AppState>,
-    session_id: String,
-    container_id: String,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_inspect(&session_id, &container_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_run(
-    state: State<'_, AppState>,
-    session_id: String,
-    input: DockerRunInput,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_run(&session_id, &input)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_prune_containers(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_prune_containers(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_list_images(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<Vec<DockerImage>, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_list_images(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_pull_image(
-    state: State<'_, AppState>,
-    session_id: String,
-    image: String,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_pull_image(&session_id, &image)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_remove_image(
-    state: State<'_, AppState>,
-    session_id: String,
-    image_id: String,
-    force: bool,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_remove_image(&session_id, &image_id, force)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_prune_images(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_prune_images(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_list_compose(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<DockerComposeListResult, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_list_compose(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_compose_action(
-    state: State<'_, AppState>,
-    session_id: String,
-    config_file: String,
-    action: String,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_compose_action(&session_id, &config_file, &action)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_list_networks(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<Vec<DockerNetwork>, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_list_networks(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_create_network(
-    state: State<'_, AppState>,
-    session_id: String,
-    name: String,
-    driver: String,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_create_network(&session_id, &name, &driver)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_remove_network(
-    state: State<'_, AppState>,
-    session_id: String,
-    id: String,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_remove_network(&session_id, &id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_prune_networks(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_prune_networks(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_list_volumes(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<Vec<DockerVolume>, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_list_volumes(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_create_volume(
-    state: State<'_, AppState>,
-    session_id: String,
-    name: String,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_create_volume(&session_id, &name)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_remove_volume(
-    state: State<'_, AppState>,
-    session_id: String,
-    name: String,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_remove_volume(&session_id, &name)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_prune_volumes(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<String, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_prune_volumes(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_overview(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<DockerOverview, String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_overview(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_rename(
-    state: State<'_, AppState>,
-    session_id: String,
-    container_id: String,
-    new_name: String,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_rename(&session_id, &container_id, &new_name)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_ensure_dir(
-    state: State<'_, AppState>,
-    session_id: String,
-    path: String,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_ensure_dir(&session_id, &path)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn docker_restart_daemon(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<(), String> {
-    state
-        .require_feature(Feature::DockerWorkspace)?
-        .sessions
-        .docker_restart_daemon(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ops_systemd_list(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<SystemdListResult, String> {
-    state.require_unlocked()?
-        .sessions
-        .ops_systemd_list(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ops_systemd_action(
-    state: State<'_, AppState>,
-    session_id: String,
-    unit: String,
-    action: String,
-) -> Result<(), String> {
-    state.require_unlocked()?
-        .sessions
-        .ops_systemd_action(&session_id, &unit, &action)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ops_log_stream_start(
-    state: State<'_, AppState>,
-    session_id: String,
-    kind: String,
-    target: String,
-    tail: Option<u32>,
-    timestamps: Option<bool>,
-    on_chunk: Channel<String>,
-) -> Result<String, String> {
-    let svc = if kind == "docker" {
-        state.require_feature(Feature::DockerWorkspace)?
-    } else {
-        state.require_unlocked()?
-    };
-    svc.sessions
-        .start_log_stream(
-            &session_id,
-            &kind,
-            &target,
-            tail,
-            timestamps.unwrap_or(false),
-            move |chunk| {
-                let _ = on_chunk.send(chunk);
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ops_log_stream_stop(state: State<'_, AppState>, stream_id: String) -> Result<(), String> {
-    state.require_unlocked()?.sessions.stop_log_stream(&stream_id).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn ops_cron_list(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<CrontabResult, String> {
-    state.require_unlocked()?
-        .sessions
-        .ops_cron_list(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ops_cron_save(
-    state: State<'_, AppState>,
-    session_id: String,
-    content: String,
-) -> Result<(), String> {
-    state.require_unlocked()?
-        .sessions
-        .ops_cron_save(&session_id, &content)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn db_conn_list(state: State<'_, AppState>) -> Result<Vec<DbConnectionConfig>, String> {
-    state.require_unlocked()?.db.list_db_connections().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn db_conn_save(
-    state: State<'_, AppState>,
-    input: DbConnectionInput,
-) -> Result<DbConnectionConfig, String> {
-    state.require_unlocked()?.db.save_db_connection(input).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn db_conn_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.require_unlocked()?.db.delete_db_connection(&id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn db_connect(state: State<'_, AppState>, conn_id: String) -> Result<String, String> {
-    let svc = state.require_feature(Feature::DatabaseManager)?;
-    let (cfg, password) = svc
-        .db
-        .get_db_connection_with_secret(&conn_id)
-        .map_err(|e| e.to_string())?;
-
-    // 如绑定了 SSH 主机，自动拉起（或复用）SSH 本地端口转发隧道
-    let tunnel = if let Some(ssh_host_id) = cfg.ssh_host_id.as_deref() {
-        let (ssh_host, ssh_secret) = svc
-            .db
-            .get_host_with_secret(ssh_host_id)
-            .map_err(|e| format!("读取 SSH 隧道主机失败: {e}"))?;
-        let t = svc
-            .sessions
-            .open_local_tunnel(&ssh_host, ssh_secret, &cfg.host, cfg.port)
-            .await
-            .map_err(|e| format!("建立 SSH 隧道失败: {e}"))?;
-        Some(t)
-    } else {
-        None
-    };
-
-    svc.db_manager
-        .connect(&cfg, password, tunnel)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn db_disconnect(state: State<'_, AppState>, db_session_id: String) -> Result<(), String> {
-    state.require_unlocked()?.db_manager.disconnect(&db_session_id).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn db_list_databases(
-    state: State<'_, AppState>,
-    db_session_id: String,
-) -> Result<Vec<String>, String> {
-    state
-        .require_feature(Feature::DatabaseManager)?
-        .db_manager
-        .list_databases(&db_session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn db_list_tables(
-    state: State<'_, AppState>,
-    db_session_id: String,
-    database: String,
-) -> Result<Vec<TableInfo>, String> {
-    state
-        .require_feature(Feature::DatabaseManager)?
-        .db_manager
-        .list_tables(&db_session_id, &database)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn db_table_schema(
-    state: State<'_, AppState>,
-    db_session_id: String,
-    database: String,
-    table: String,
-) -> Result<Vec<ColumnSchema>, String> {
-    state
-        .require_feature(Feature::DatabaseManager)?
-        .db_manager
-        .table_schema(&db_session_id, &database, &table)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn db_execute_sql(
-    state: State<'_, AppState>,
-    db_session_id: String,
-    database: Option<String>,
-    sql: String,
-) -> Result<QueryResult, String> {
-    state
-        .require_feature(Feature::DatabaseManager)?
-        .db_manager
-        .execute_sql(&db_session_id, database.as_deref(), &sql)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn mcp_get_state(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
     Ok(state.require_unlocked()?.mcp.snapshot().await)
 }
@@ -1181,6 +633,17 @@ async fn mcp_stop(state: State<'_, AppState>) -> Result<McpStateSnapshot, String
 async fn mcp_clear_logs(state: State<'_, AppState>) -> Result<McpStateSnapshot, String> {
     state.require_unlocked()?.mcp.clear_logs().await;
     Ok(state.require_unlocked()?.mcp.snapshot().await)
+}
+
+#[tauri::command]
+async fn mcp_set_active_host(
+    state: State<'_, AppState>,
+    host_id: Option<String>,
+) -> Result<(), String> {
+    if let Ok(svc) = state.require_unlocked() {
+        svc.mcp.set_active_host(host_id).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1262,6 +725,7 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let vault_store = Arc::new(VaultStore::new(&data_dir));
             let app_state = AppState {
+                app_handle: app.handle().clone(),
                 data_dir,
                 vault_store: Arc::clone(&vault_store),
                 services: RwLock::new(None),
@@ -1294,6 +758,7 @@ pub fn run() {
             group_rename,
             group_delete,
             host_move_group,
+            host_update_notes,
             ssh_connect,
             ssh_write,
             ssh_resize,
@@ -1313,52 +778,12 @@ pub fn run() {
             sftp_pack_download,
             monitor_sample,
             monitor_system_info,
-            ops_docker_list,
-            ops_docker_action,
-            ops_docker_exec_tab,
-            docker_stats,
-            docker_batch_action,
-            docker_inspect,
-            docker_run,
-            docker_prune_containers,
-            docker_list_images,
-            docker_pull_image,
-            docker_remove_image,
-            docker_prune_images,
-            docker_list_compose,
-            docker_compose_action,
-            docker_list_networks,
-            docker_create_network,
-            docker_remove_network,
-            docker_prune_networks,
-            docker_list_volumes,
-            docker_create_volume,
-            docker_remove_volume,
-            docker_prune_volumes,
-            docker_overview,
-            docker_rename,
-            docker_ensure_dir,
-            docker_restart_daemon,
-            ops_systemd_list,
-            ops_systemd_action,
-            ops_log_stream_start,
-            ops_log_stream_stop,
-            ops_cron_list,
-            ops_cron_save,
-            db_conn_list,
-            db_conn_save,
-            db_conn_delete,
-            db_connect,
-            db_disconnect,
-            db_list_databases,
-            db_list_tables,
-            db_table_schema,
-            db_execute_sql,
             mcp_get_state,
             mcp_update_config,
             mcp_start,
             mcp_stop,
             mcp_clear_logs,
+            mcp_set_active_host,
             license_status,
             license_activate,
             license_clear,

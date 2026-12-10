@@ -1,23 +1,25 @@
-# RustShell 开发文档（AI & 开发者速览）
+# RustShell 开发文档（AI 运维工作台速览）
 
-> 用 **Rust + Tauri 2.x + React + xterm.js** 重写 FinalShell，目标打造轻量、高性能、跨平台的 SSH / SFTP / 服务器实时监控桌面客户端。
+> 用 **Rust + Tauri 2.x + React + xterm.js** 打造的下一代 **AI 运维工作台**：结合 **抗量子 SSH 传输（ML-KEM-768）**、**本地全量加密 Vault**、**4 工具低 Token 内置 MCP Server**、**增强零 Agent 实时监控** 与 **右侧实时 AI 操作动态流**，让 AI 安全、低耗、可视化地接管服务器日常运维与项目部署。
 
 ---
 
-## 1. 技术栈与核心设计原则
+## 1. 产品定位与核心设计原则
 
-- **桌面框架**：Tauri 2.x（已开启 `protocol-asset` 供未来终端本地背景图使用；已集成 `tauri-plugin-dialog`）
-- **Rust 后端**：Cargo Workspace，`tokio` 异步运行时
-  - SSH / SFTP：`russh` 0.50（纯 Rust 全异步）+ `russh-sftp` 2.4 + `tar` + `flate2`
-  - 数据库引擎：`sqlx` 0.8（纯 Rust 全异步，支持 MySQL / PostgreSQL，`tls-rustls-ring`）
-  - 内置 MCP Server：`axum` 0.8（Streamable HTTP `127.0.0.1:<port>/mcp`，Bearer Token 鉴权，实时细粒度权限）
-  - 存储与加密：`rusqlite`（`bundled`）+ `argon2` + `aes-gcm`
-  - 会话注册表：`dashmap`
-- **Web 前端**：React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + Zustand + `@xterm/xterm`（WebGL 自动降级）+ `lucide-react`
+- **定位**：**AI 运维工作台**（而非传统大而全的纯人工 SSH/DB 客户端）。已主动精简前端人工 Docker/Systemd/Crontab/数据库表单工作区，将界面聚焦于 **多标签 SSH 终端 + 左侧增强监控 + 底部 SFTP 文件管理 + 右侧 AI 操作动态流**；底层 Docker/Systemd/Crontab/SFTP/隧道能力统一沉淀给内置 MCP 供 AI 高效调用。
+- **商业模式**：**桌面端全部本地能力永久免费、免登录离线可用**；未来仅高级云服务（多设备端到端加密云同步、海外加速节点）通过登录账号校验订阅权益。
+- **技术栈**：
+  - **桌面框架**：Tauri 2.x（`tauri-plugin-dialog` / `tauri-plugin-updater` / `tauri-plugin-process`）
+  - **Rust 后端**：Cargo Workspace，`tokio` 异步运行时
+    - SSH / SFTP：`russh` 0.66（`ring` 后端，启用 `kex-mlkem` / `kex-mlkem-nistp` / `kex-sntrup` / `key-mldsa` 抗量子混合密钥交换，自动向下兼容经典算法）+ `russh-sftp` 2.4 + `tar` + `flate2`
+    - 内置 MCP Server：`axum` 0.8（Streamable HTTP `127.0.0.1:<port>/mcp`，Bearer Token 鉴权，6 项实时细粒度权限 + Tauri `mcp-updated` 实时推送）
+    - 存储与加密：`rusqlite`（`bundled`）+ `argon2` + `aes-gcm` + `hmac-sha256`
+    - 会话注册表：`dashmap`
+  - **Web 前端**：React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + Zustand + `@xterm/xterm`（WebGL 自动降级）+ `lucide-react`
 - **核心架构原则**：
   1. **核心与 UI 彻底解耦**：业务逻辑全部下沉到 `crates/*`，`apps/desktop/src-tauri` 仅作薄胶水层。
-  2. **单连接多路复用**：每个 `SshSessionHandle` 持有一个 `russh::client::Handle`，终端 PTY、SFTP 子系统（`OnceCell` 懒加载复用）、监控采集与打包传输（`exec` 通道）全部复用同一条 SSH 连接。
-  3. **传输层抽象**：`crates/transport` 抽象统一 `AsyncStream`，上层 `russh` 不直接依赖 `TcpStream`，便于后续无缝接入代理/跳板机、QUIC 或 KCP+FEC 海外加速。
+  2. **单连接多路复用 + 断线自愈**：每个 `SshSessionHandle` 持有一个 `russh::client::Handle`，终端 PTY、SFTP（`OnceCell` 懒加载复用）、监控采集、打包传输、本地端口转发隧道与 MCP 命令全部复用同一条 SSH 连接；MCP 自动检测并剔除僵尸连接后静默重连。
+  3. **传输层抽象**：`crates/transport` 抽象统一 `AsyncStream`，便于后续无缝接入代理/跳板机、QUIC 或 KCP+FEC 海外加速。
   4. **同步字段预留**：SQLite 所有业务表统一使用 UUID 主键 + `updated_at` + `deleted_at`（软删除墓碑），便于后续实现多设备增量同步。
 
 ---
@@ -29,17 +31,15 @@
 ├── Cargo.toml                           # Workspace 根配置与共享依赖
 ├── DEVELOPMENT.md                       # 本文档
 ├── crates/
-│   ├── core/                            # 数据模型、SQLite、凭据加密 Vault
+│   ├── core/                            # 数据模型（含加密主机档案 notes）、SQLite、信封加密 Vault
 │   │   └── src/{lib,model,crypto,db}.rs
-│   ├── license/                         # Ed25519 双证书授权引擎（远程策略 + 离线激活码 + 签发 CLI）
+│   ├── license/                         # Ed25519 授权与远程策略校验引擎（含签发 CLI）
 │   │   └── src/{lib.rs,bin/license_keygen.rs}
 │   ├── transport/                       # 传输层抽象（直连 TCP_NODELAY；预留代理/QUIC/KCP）
 │   │   └── src/lib.rs
-│   ├── ssh/                             # SSH 会话池、PTY、SFTP、监控采集、Docker 管理、打包传输、本地端口转发隧道
+│   ├── ssh/                             # 抗量子 SSH 会话池、PTY、SFTP、过滤打包传输、增强监控、Docker/Systemd/Cron、本地隧道
 │   │   └── src/{lib,manager,sftp,monitor,ops,docker}.rs
-│   ├── db/                              # 基于 sqlx 的 MySQL / PostgreSQL 异步查询引擎
-│   │   └── src/lib.rs
-│   └── mcp/                             # 内置 Streamable HTTP MCP Server（16 个工具 + 8 项实时权限 + 审计日志）
+│   └── mcp/                             # 内置 Streamable HTTP MCP v2（4 大低 Token 核心工具 + 实时动态流 + 后台长任务 + 隧道管理）
 │       └── src/lib.rs
 └── apps/desktop/                        # Tauri 2.x 桌面应用
     ├── package.json
@@ -48,30 +48,25 @@
     │   ├── tauri.conf.json
     │   ├── capabilities/default.json
     │   ├── icons/icon.png
-    │   └── src/{main,lib}.rs            # Tauri Commands + 二进制 Channel
+    │   └── src/{main,lib}.rs            # Tauri Commands + 二进制 Channel + mcp-updated 事件推送
     └── src/
         ├── api/tauri.ts                 # 前端 Tauri invoke / Channel 封装
-        ├── stores/appStore.ts           # Zustand 全局状态（主机、多标签、断开/重连、底部面板）
-        ├── App.tsx                      # 主布局（左栏主机/监控/数据库 + 多标签右键菜单 + 底部运维栏）
+        ├── stores/
+        │   ├── appStore.ts              # Zustand 全局状态（主机、多标签、断开/重连、底部面板）
+        │   └── monitorStore.ts          # 按会话缓存的监控状态 Store（切换标签零刷新）
+        ├── App.tsx                      # 主布局（左栏主机/监控 + 终端 + 右侧 AI 动态流 + 底部 SFTP + 右上角统一菜单）
         └── components/
             ├── HostSidebar.tsx          # 可折叠主机文件夹树 + 右键菜单
-            ├── HostModal.tsx            # 新建/编辑 SSH 主机弹窗
-            ├── TerminalView.tsx         # xterm.js 终端（二进制 Channel + Fit + WebGL + 断开保留输出）
-            ├── MonitorSidebar.tsx       # FinalShell 风格左侧实时监控栏 + 系统信息弹窗
-            ├── SftpPanel.tsx            # SFTP 面板 + 右键菜单 + 文本编辑器 + 权限/打包弹窗
-            ├── OpsPanel.tsx             # Docker / Systemd 底部快捷管理（含一键打开 Docker 工作台入口）
-            ├── DockerWorkspace.tsx      # 独立全屏 Docker 工作台 Tab（概览/容器/编排/镜像/网络/存储卷/配置）
-            ├── DockerCreateModal.tsx    # 可视化创建容器弹窗（端口/挂载/环境变量/CMD/特权模式/命令预览）
-            ├── DockerInspectModal.tsx   # 容器详情 Inspect 弹窗（概览/环境变量/挂载卷/网络/JSON + SFTP 联动）
-            ├── LogViewerModal.tsx       # 带 PTY 防残留的实时日志弹窗（行数切换/时间戳/过滤/复制）
-            ├── CronPanel.tsx            # Crontab 可视化编辑器 + 源码模式
-            ├── DbSidebar.tsx            # 数据库连接列表与右键菜单
-            ├── DbConnModal.tsx          # 新建/编辑数据库连接（支持选择 SSH 隧道主机）
-            ├── DbWorkspace.tsx          # 独立数据库工作区 Tab（库表树 + SQL 编辑器 + 分页/结构/导出）
-            ├── McpModal.tsx             # 内置 MCP Server 启停、权限档位/细粒度勾选、JSON 复制与审计日志
+            ├── HostModal.tsx            # 新建/编辑 SSH 主机弹窗（含主机档案备注）
+            ├── TerminalView.tsx         # xterm.js 终端（非活跃标签保活防闪烁 + 搜索 + 断开保留输出）
+            ├── MonitorSidebar.tsx       # 增强左侧实时监控栏（PQ 徽章 + 异常条 + CPU/Mem/DiskIO/Inode + 主机档案弹窗 + 系统信息弹窗）
+            ├── AiActivityPanel.tsx      # 终端右侧实时 AI 操作动态流（执行中脉冲卡片、筛选、Token 统计、展开摘要）
+            ├── SftpPanel.tsx            # SFTP 文件面板 + 右键菜单 + 文本编辑器 + 权限/打包弹窗
+            ├── McpModal.tsx             # 内置 MCP Server 启停、6 项细粒度权限、JSON 复制与审计日志
+            ├── AppMenuModals.tsx        # 统一设置中心、帮助速查与账号登录入口弹窗
             ├── LockScreen.tsx           # 启动密码解锁屏（Argon2id 验证、防暴力冷却、清空重置确认）
             ├── SecurityModal.tsx        # 数据加密与启动锁管理（开关密码、改密、闲置自动锁定、立即锁定）
-            ├── LicenseModal.tsx         # 授权与权益中心（公测/Pro 买断/云服务年费状态、设备指纹、离线激活码与策略同步）
+            ├── LicenseModal.tsx         # 升级与云服务说明弹窗（本地永久免费 + 账号登录校验云服务）
             └── UpdateModal.tsx          # 应用内自动更新弹窗（Ed25519 验签下载进度与一键重启更新）
 ```
 
@@ -79,57 +74,60 @@
 
 ## 3. 已完成功能清单
 
-- **应用内自动更新（Tauri 2 Updater + Cloudflare）**：
-  - 集成 `tauri-plugin-updater` + `tauri-plugin-process`，更新清单托管在 `https://rustshell.0800888.xyz/updates/latest.json`（与授权 Worker 共用），安装包支持 Ed25519 签名校验（私钥保存在 `.secrets/updater.key`，已加入 `.gitignore`）。
-  - 解锁后静默检查新版本，有更新时顶栏显示「更新 vX.Y.Z」，并支持在「授权」弹窗手动触发「检查软件更新」；已内置 [.github/workflows/release.yml](file:///Users/admin/Documents/ssh软件/.github/workflows/release.yml) 跨平台自动发版流水线。
-- **双证书商业化授权体系（Ed25519 远程策略 + 离线激活码）**：
-  - 三层权益分离：**基础功能永久免费**（SSH / SFTP / 主机管理 / 基础监控 / Systemd / Crontab / 加密锁）、**Pro 高级功能永久买断**（Docker 工作台 / 数据库管理 / 内置 MCP Server / SFTP 打包传输）、**云服务按年续费**（多设备加密云同步 / 海外加速节点）。
-  - 支持公测期全功能限免与未来**一键远程切换正式收费**：通过编译期注入 `RUSTSHELL_LICENSE_PUBKEY` 与 `RUSTSHELL_POLICY_URL`（托管静态签名 `policy.json`），所有已发布版本启动时静默验签更新策略；配合加密 SQLite `app_meta_enc` 持久化策略缓存与单调时钟防回拨保护。
-  - 内置发码与签发 CLI：`cargo run -p finalshell-license --bin license-keygen -- init | sign-license | sign-policy | verify-license | verify-policy`。
-- **全量数据加密 & 启动密码锁（信封加密 DEK + KEK）**：
-  - 所有本地业务数据（主机名、IP、端口、用户名、密码/私钥、分组名、SSH 指纹、数据库连接、MCP Token）全部采用 **AES-256-GCM（带 AAD）整行加密**落盘，`known_hosts` / `host_groups` 使用 **HMAC-SHA256 盲索引**，旧版明文库自动原子迁移并彻底清除历史明文页面与 WAL 残留。
-  - 顶栏「安全」入口支持**随时开启 / 修改 / 关闭启动密码**（Argon2id 64MiB 派生 KEK 包装 32B DEK，开启后安全覆写删除磁盘 `vault.key`；无密码无法解密任何数据）。
-  - 后端强门禁：未解锁时 `Database` 与 `MCP Server` 均不启动，所有业务 IPC 一律拦截；支持顶栏**一键手动锁定**、**闲置 5/15/30/60 分钟自动锁定**、连续输错防暴力冷却与「输入 RESET 清空重置」。
-- **内置 MCP Server（供 AI 客户端调用）**：
-  - 本地 Streamable HTTP 服务（默认 `http://127.0.0.1:17920/mcp` + Bearer Token），共享桌面端 SSH / DB 连接池，绝不暴露原始密码/私钥。
-  - 桌面端右上角 `MCP` 窗口支持：**一键启停**、端口与 Token 管理、**「只读模式 / 所有权限」两档预设** + **8 项细粒度权限复选框实时生效**、一键复制 AI 客户端接入 JSON、实时 AI 调用审计日志。
-- **主机管理 & 加密存储**：主机增删改查、可折叠文件夹分组（`host_groups` 表持久化 + 右键菜单新建/重命名/删除文件夹与移动主机）、密码 / 私钥认证、SQLite WAL 持久化、AES-256-GCM 凭据加密。
-- **多标签 SSH 终端 & 标签右键管理**：`russh` PTY 双向流 + Tauri 2 二进制 `Channel<InvokeResponseBody>` 零拷贝推送 + 自动 resize；支持从 Docker 卡片复用宿主机连接一键新开容器独立终端 Tab；顶部标签右键菜单支持 **复制标签 / 连接 / 连接全部 / 断开（保留输出） / 关闭 / 关闭其他 / 关闭全部**。
-- **Docker 完整管理工作台（双形态：底部快捷抽屉 + 独立全屏 `DockerWorkspace` 标签页）**：
-  - 零 Agent 直连 SSH 执行并采用 `--format '{{json .}}'` 解析，宿主机重连后自动跟随最新 SSH 会话
-  - **容器**：状态计数筛选（所有/已启动/已停止）、表格/卡片视图切换、自动刷新（5s/10s/30s）、异步 CPU%/内存% 监控、IP/编排项目/端口展示；单容器支持终端、实时日志、启停/重启/暂停/恢复/强杀/重命名/详情 Inspect/删除；底部批量操作栏与一键清理；可视化创建容器（端口/挂载/环境变量/CMD/特权模式 + `docker run` 预览）
-  - **编排 (Compose)**：项目列表、`up -d`/`down`/`restart`/`pull`、**新建编排**（自动建目录 + 写 YAML + 启动）与**在线编辑 YAML 并重新部署**
-  - **镜像 / 网络 / 存储卷**：镜像拉取、删除/强删、清理、使用状态识别与一键创建容器；网络与存储卷列表/新建/删除/清理；存储卷与容器挂载点支持**一键跳转 SFTP 打开宿主机目录**
-  - **概览 & 配置**：Docker 版本、资源计数与 `docker system df` 磁盘占用；在线编辑 `/etc/docker/daemon.json`（内置镜像加速源与日志切割预设）并一键重启 Docker 服务
-- **Systemd / 定时任务快捷管理（底部多功能面板：`文件 (SFTP)` | `Docker` | `Systemd` | `定时任务`）**：
-  - Systemd：极简响应式卡片网格 + 搜索与状态筛选、实时 `journalctl -f` 日志流、重启、启动/停止
-  - 定时任务（Crontab 可视化编辑器，`CronPanel.tsx`）：常用周期预设、5 段可视化输入、实时中文执行说明预览、一键启用/禁用、删除与源码模式（通过 SSH stdin 管道安全写入 `crontab -`）
-  - 实时日志弹窗（`LogViewerModal`）：带 PTY 防远端僵尸进程、支持历史行数切换（200/500/1000）、Docker 时间戳开关、暂停滚动、关键词过滤、复制与清空
-- **FinalShell 风格左侧实时监控栏**（零 Agent，单次复合 `exec` 采集）：
-  - IP 一键复制、`系统信息` 详情弹窗（OS / 内核 / 架构 / CPU 型号核数 / 内存 / 运行时间）
-  - 运行天数、1/5/15 分钟负载、CPU / 内存 / 交换 / 根分区磁盘 `/` 彩色进度条
-  - Top 进程紧凑表（支持点击表头按 CPU / 内存排序）
-  - **多网卡实时速度监控**（下拉可多选多个网卡同时监控，SVG 红/绿柱状走势图）
-  - SSH 采样 RTT 延迟折线图、**TCP 连接状态统计（活跃/TW/监听/CW）+ 监听端口列表（端口/进程/监听范围）**
-- **数据库管理（Phase 1：MySQL / PostgreSQL + 自动 SSH 隧道）**：
-  - 左侧栏 `主机 | 监控 | 数据库` 切换，支持数据库配置加密存储（`db_connections` 表）与绑定任意已有 SSH 主机自动拉起/复用本地端口转发隧道（`LocalTunnel`）。
-  - 右侧主工作区独立数据库 Tab（`DbWorkspace.tsx`）：左侧库/表树、顶部 SQL 编辑器（`⌘↵` 执行）、底部查询结果分页浏览与表结构查看、执行耗时统计及一键导出 CSV / JSON。
-  - Phase 2 预留：Redis（`SCAN` 前缀树 + 键值编辑 + TTL）、SQL 历史与单元格内联修改。
-- **同连接 SFTP 文件管理**：
-  - 目录浏览、路径跳转、新建文件夹/空文件、重命名、单文件流式上传/下载、删除、`rm -rf` 快速删除
-  - **内置远程文本编辑器**（双击文件或右键打开，`⌘S / Ctrl+S` 保存，限制 2MB）
-  - **可视化文件权限 (`chmod`)**（r/w/x 复选框 + 八进制同步 + 目录递归 `-R`）
-  - **打包传输（高级版）**：`tar + gzip` 流式管道，支持打包上传本地文件夹并在远端自动解压、打包下载远端目录并在本地自动解压
+### 3.1 内置 MCP v2（4 大低 Token 核心工具，面向 AI 运维深度优化）
+- **极简 4 工具架构**（Schema Token 较 19 工具压降 70%+；全部改用紧凑文本/表格返回，响应 Token 节省 60%～80%）：
+  1. **`server`**：
+     - `list`：紧凑主机表，自动标记桌面端当前激活主机（`*`）、在线状态与主机档案摘要；
+     - `inspect`：单连接并发一键体检（主机档案 + 自动异常告警 + CPU 四项细分/核数 + 内存/Cache/Swap + 磁盘/Inode/IO + 网卡 + TCP + 监听端口 + Top 进程 + 失败 Systemd 服务 + 异常容器）；
+     - `sysinfo` / `disk_usage`（定位 Top 15 大目录）；
+     - `note`（`append` / `replace`）：AI 部署或排障后自动在加密「主机档案」中记录项目路径、架构、端口与运维禁忌；
+     - `tunnel_open` / `tunnel_list` / `tunnel_close`：一键开启/管理本机 `127.0.0.1` 到远端内网端口的 SSH 转发隧道（停止 MCP 时自动清理）。
+  2. **`exec`**：
+     - 支持单机、`hosts` 列表或 `group` 分组并发执行，内置高危命令拦截、ANSI 色码剥离、40%/60% 头尾智能截断；
+     - 支持 `stdin` 喂入确认输入（适配带 `y/N` 或菜单提示的脚本）；
+     - 支持 **`background: true` 后台长任务模式**（立即返回 `job_id`，通过 `exec(job_id)` 增量拉取日志尾部与退出码，支持 `cancel: true`，彻底避免 `docker build` / `apt` 触发 MCP 客户端超时）。
+  3. **`file`**：
+     - `ls` / `read`（支持 `start_line`/`end_line` 行号切片与 `grep` 过滤）/ `download`（单文件或目录打包拉取到本地）；
+     - `write` / **`patch`（精准局部替换，默认自动生成 `.rustshell.bak.*` 备份）** / **`restore`（一键回滚最新或指定备份）**；
+     - **`sudo: true` 安全提权**（非 `root` 账号读写 `/etc/nginx` 等系统配置，优先免密 `sudo -n`，需要密码时从本地 Vault 经 `stdin` 传给 `sudo -S`，密码绝不暴露）；
+     - **`upload` 智能打包上传**（本地目录自动 `tar+gz` 流式上传并在远端 `mkdir -p` 解压，默认自动排除 `node_modules` / `.git` / `target` / `.DS_Store` / `__pycache__` / `.venv` 等目录）；
+     - `mkdir` / `rm` / `chmod`。
+  4. **`service`**：
+     - 统一管理 `docker` / `compose` / `systemd` / `cron`（`list` / `logs` / `inspect` / `start` / `stop` / `restart` / `reload` / `up` / `down` / `pull` / `save`）；
+     - `logs` 支持 `grep` / `since` / `tail`、自动去色码与连续重复行折叠（`[repeated xN]`）；`docker inspect` 与 `systemd inspect` 均做精简压缩。
+- **桌面端 ↔ MCP 协同**：
+  - 切换主机标签时自动同步 `active_host_id`，AI 省略 `host` 参数即指向当前激活主机；
+  - 遇到空闲断线/僵尸会话（`Broken pipe` / `channel closed` 等）自动剔除并静默重连重试 1 次；
+  - **右侧实时 AI 操作动态流（`AiActivityPanel.tsx`）**：基于 Tauri `mcp-updated` 事件毫秒级推送，支持执行中脉冲卡片、「全部 / 当前主机」筛选、累计调用/估算 Token 统计、点击展开返回摘要与一键启停 MCP。
+
+### 3.2 全链路抗量子安全与本地加密锁
+- **传输层抗量子（`russh 0.66`）**：默认优先协商 **NIST FIPS 203 `mlkem768x25519-sha256`**、`mlkem768nistp256-sha256`、`mlkem1024nistp384-sha384` 与 **`sntrup761x25519-sha512@openssh.com`**，自动兼容经典 `curve25519` / `ecdh` / `dh`；监控栏 IP 旁实时显示 **`PQ`** 盾牌徽章（悬停展示实际协商算法）。
+- **存储层抗量子级信封加密（DEK + KEK）**：所有主机名、IP、端口、用户名、密码/私钥、主机档案 `notes`、分组名、SSH 指纹与 MCP Token 均采用 **AES-256-GCM（带 AAD）整行加密**落盘，`known_hosts` / `host_groups` 使用 **HMAC-SHA256 盲索引**；支持随时开关/修改启动密码（Argon2id 64MiB）、手动锁定、闲置自动锁定与清空重置。
+
+### 3.3 增强实时监控栏（零 Agent，单次复合 `exec` + 切标签不刷新）
+- **按会话持久化缓存（`monitorStore.ts`）**：多主机切换标签或切换侧边栏时保留所有指标与 40 点历史曲线，零白屏闪烁，断开/关闭时自动清理；
+- **丰富运维指标**：
+  - `PQ` 抗量子连接徽章、`系统信息` 详情弹窗、**`主机档案` 查看与手动编辑弹窗**；
+  - 智能异常提醒条（CPU / 内存 / 磁盘 / Inode ≥ 85%、`iowait` ≥ 20%、`steal` ≥ 15%、高负载、`CLOSE_WAIT` 异常）；
+  - CPU 总占用 + `usr / sys / io / st` 四项细分；内存实际已用 + Buff/Cache 分段条；交换分区；
+  - 根分区磁盘占用 + 实时磁盘读写 `IO R/W` + 根分区 `Inode %` + 点击展开全部分区（自动过滤 `/snap` `/run` `/dev` `/sys` `/proc`）；
+  - Top 5 进程表（按 CPU/内存排序）、多网卡勾选与速率柱状图、SSH RTT 折线图、TCP 状态统计与监听端口列表。
+
+### 3.4 多标签终端、SFTP、极简菜单与自动更新
+- **多标签 SSH 终端（`TerminalView.tsx`）**：`russh` PTY 双向流 + Tauri 二进制 Channel 零拷贝推送；非活跃标签保持布局尺寸避免切标签字体放大闪烁；支持 `⌘F` 终端搜索、右键复制粘贴与标签 7 项右键管理（复制/连接/连接全部/断开保留输出/关闭/关闭其他/关闭全部）。
+- **同连接 SFTP 文件面板（`SftpPanel.tsx`）**：目录浏览、路径跳转、新建、重命名、单文件流式上传/下载、`rm -rf`、内置文本编辑器（`⌘S` 保存，2MB 限制）、可视化 `chmod` 与 `tar+gz` 打包上传/下载。
+- **右上角极简统一菜单**：收起冗余按钮，仅保留单个菜单图标，内置 **登录 / 设置（MCP、安全锁、面板开关） / 检查软件更新 / 帮助 / 升级**。
+- **应用内自动更新**：Tauri 2 Updater + Ed25519 验签（托管于 `https://rustshell.0800888.xyz/updates/latest.json`），内置 [.github/workflows/release.yml](file:///Users/admin/Documents/ssh软件/.github/workflows/release.yml) 跨平台发版流水线。
 
 ---
 
 ## 4. 常用开发与构建命令
 
 ```bash
-# 校验整个 Rust Workspace
-cargo check
+# 校验整个 Rust Workspace 并运行全部单元测试
+cargo test
 
-# 校验前端 TypeScript 与构建
+# 校验前端 TypeScript 与打包构建
 cd apps/desktop && pnpm build
 
 # 启动 Tauri 桌面端开发模式
@@ -142,20 +140,14 @@ cd apps/desktop && pnpm tauri dev
 
 1. **禁止使用 `window.prompt()` / `window.confirm()`**：macOS WKWebView 默认静默拦截，所有交互弹窗必须使用 React 自定义组件。
 2. **pnpm 12 构建脚本白名单**：`apps/desktop/pnpm-workspace.yaml` 已配置 `allowBuilds: { esbuild: true }`，不要删掉。
-3. **SFTP 与监控共享连接**：所有新增 SSH 子操作（如进程管理、端口监听）均应复用 `SshSessionHandle::exec_command` / `exec_checked`，不要重复建 TCP 连接。
-4. **本地加密密钥**：`src-tauri/src/lib.rs` 在 `app_data_dir/vault.key` 自动生成每机随机 32 字节密钥（`0600` 权限），并兼容无缝重加密迁移旧版固定密钥数据；未来做多设备云同步时再升级为用户主密码派生。
+3. **非活跃终端标签禁止用 `display: none`**：必须使用 `absolute inset-0` + `invisible opacity-0 pointer-events-none`，否则 xterm WebGL 画布会因容器坍缩为 `0×0` 在切回时字体放大闪烁。
+4. **SFTP 与监控共享连接**：所有新增 SSH 子操作均应复用 `SshSessionHandle::exec_command` / `exec_checked` / `exec_with_timeout`，不要重复建 TCP 连接。
 
 ---
 
 ## 6. 后续功能路线图（Roadmap）
 
-1. **智能命令输入框（专业版/高级版）**：
-   - 终端底部命令输入框、SQLite + FTS5 无限制命令历史与路径历史、历史命令左右键分词选中替换、路径弹窗选择、快捷命令管理。
-2. **高级进程与网络端口监控（高级版）**：
-   - 点击监控栏进程表弹出全量进程管理（搜索/排序/`kill`）及 `ss -tunap` 进程监听端口与连接状态视图。
-3. **外观与终端个性化（专业版）**：
-   - 本地图片设为终端背景（利用已开启的 `asset://` + `xterm.js` `allowTransparency`）、透明度/模糊度调节、亮色/暗色主题切换。
-4. **多设备自动同步**：
-   - 基于 SQLite `updated_at` / `deleted_at` 实现端到端加密增量同步（支持 WebDAV / S3 / 自建服务），覆盖主机配置、命令历史、路径历史、快捷命令与参数历史。
-5. **海外服务器加速（`crates/transport`）**：
-   - 先补齐代理 / JumpHost 跳板机；再基于 `quinn`（QUIC + BBR）或 `tokio-kcp` + `reed-solomon-erasure` 实现单文件自动部署的双边加速隧道。
+1. **AI 写操作桌面端审批门禁**：在右侧 `AiActivityPanel` 中支持开启「写操作需人工一键允许/拒绝（或本次会话信任）」模式，实现更安全的人机共驾。
+2. **云账号体系与多设备端到端加密同步**：基于 SQLite `updated_at` / `deleted_at` 实现主机配置、分组与主机档案的跨设备零知识同步。
+3. **海外服务器加速节点（`crates/transport`）**：补齐代理 / JumpHost 跳板机，并基于 QUIC 或 KCP+FEC 提供低延迟跨国中继加速。
+4. **智能命令历史与终端个性化**：SQLite + FTS5 命令历史检索、终端主题与背景自定义。

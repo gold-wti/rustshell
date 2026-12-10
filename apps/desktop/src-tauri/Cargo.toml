@@ -23,5 +23,4 @@ tauri-plugin-process = "2"
 finalshell-core = { path = "../../../crates/core" }
 finalshell-license = { path = "../../../crates/license" }
 finalshell-ssh = { path = "../../../crates/ssh" }
-finalshell-db = { path = "../../../crates/db" }
 finalshell-mcp = { path = "../../../crates/mcp" }

@@ -182,7 +182,7 @@ export function SecurityModal({
               </span>
             </div>
             <p className="mt-2 text-[11px] leading-relaxed text-zinc-500">
-              主机名、IP、用户名、密码/私钥、SSH 指纹、数据库连接与 MCP Token 均已全量加密落盘。开启启动密码后，无密码将无法解密任何信息。
+              SSH 传输优先协商 NIST FIPS 203 抗量子混合密钥交换（ML-KEM-768 + X25519）；本地主机名、IP、用户名、密码/私钥、SSH 指纹与 MCP Token 均采用抗量子级 AES-256-GCM + Argon2id 全量加密落盘。开启启动密码后，无密码将无法解密任何信息。
             </p>
           </div>
 

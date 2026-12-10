@@ -32,8 +32,6 @@ const READONLY_PRESET: McpPermissions = {
   sftp_write: false,
   ops_read: true,
   ops_write: false,
-  db_read: true,
-  db_write: false,
 };
 
 const FULL_PRESET: McpPermissions = {
@@ -43,8 +41,6 @@ const FULL_PRESET: McpPermissions = {
   sftp_write: true,
   ops_read: true,
   ops_write: true,
-  db_read: true,
-  db_write: true,
 };
 
 const PERMISSION_ITEMS: {
@@ -55,50 +51,38 @@ const PERMISSION_ITEMS: {
 }[] = [
   {
     key: "read_hosts_monitor",
-    label: "主机列表与实时监控",
-    desc: "查看主机、CPU/内存/网卡监控与系统详情",
+    label: "主机列表与一键体检 (server)",
+    desc: "查看主机/活跃标签、一键健康体检、系统详情与磁盘大文件占用",
     write: false,
   },
   {
     key: "ssh_exec",
-    label: "执行远程 Shell 命令",
-    desc: "调用 ssh_exec（带 30s 超时与高危命令拦截）",
+    label: "执行远程命令 (exec)",
+    desc: "支持单机/多机/分组并发执行，自动去色码截断与高危命令拦截",
     write: true,
   },
   {
     key: "sftp_read",
-    label: "SFTP 读取文件",
-    desc: "浏览远程目录与读取文本文件内容",
+    label: "文件浏览与切片读取 (file)",
+    desc: "列目录、按行号切片或 grep 精准读取远端文本",
     write: false,
   },
   {
     key: "sftp_write",
-    label: "SFTP 写入文件",
-    desc: "修改或创建远程文本文件",
+    label: "文件修改与打包上传 (file)",
+    desc: "局部 Patch（自动备份）、回滚、写入及本地文件/目录 tar+gz 上传",
     write: true,
   },
   {
     key: "ops_read",
-    label: "Docker / Systemd / 定时任务查看",
-    desc: "查看容器、服务、Crontab 列表与最近日志",
+    label: "服务与日志排查 (service)",
+    desc: "查看 Docker/Compose/Systemd/Crontab 状态、精简 Inspect 与过滤日志",
     write: false,
   },
   {
     key: "ops_write",
-    label: "Docker / Systemd 服务控制",
-    desc: "启停、重启或重载容器与系统服务",
-    write: true,
-  },
-  {
-    key: "db_read",
-    label: "数据库只读查询",
-    desc: "查看库/表结构与 SELECT / SHOW / EXPLAIN",
-    write: false,
-  },
-  {
-    key: "db_write",
-    label: "数据库写入操作",
-    desc: "执行 INSERT / UPDATE / DELETE / DDL",
+    label: "服务与编排控制 (service)",
+    desc: "启停/重启/重载容器、Compose 编排与系统服务，及保存定时任务",
     write: true,
   },
 ];

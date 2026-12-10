@@ -853,16 +853,19 @@ export const LANDING_HTML = `<!DOCTYPE html>
       <p>当前版本 v0.1.0，本地所有功能永久免费开放，免登录打开即用，支持应用内 Ed25519 验签自动更新。</p>
       <div class="dl-grid">
         <div class="dl-card">
-          <strong>macOS (Apple Silicon / Intel)</strong>
-          <span>macOS 12+ · Universal / aarch64 .dmg</span>
+          <strong>macOS (Apple Silicon)</strong>
+          <span>M1 / M2 / M3 / M4 · 8.9 MB</span>
+          <a href="/dl/RustShell_0.1.0_aarch64.dmg" class="btn btn-primary" style="width:100%;margin-top:12px;">下载 ARM64 (.dmg)</a>
+        </div>
+        <div class="dl-card">
+          <strong>macOS (Intel)</strong>
+          <span>x86_64 · macOS 12+ · 9.3 MB</span>
+          <a href="/dl/RustShell_0.1.0_x64.dmg" class="btn btn-secondary" style="width:100%;margin-top:12px;">下载 Intel (.dmg)</a>
         </div>
         <div class="dl-card">
           <strong>Windows (x64)</strong>
-          <span>Windows 10 / 11 · NSIS / MSI 安装包</span>
-        </div>
-        <div class="dl-card">
-          <strong>Linux (x64)</strong>
-          <span>Ubuntu / Debian / Arch · AppImage / deb</span>
+          <span>Windows 10 / 11 · 6.1 MB</span>
+          <a href="/dl/RustShell_0.1.0_x64-setup.exe" class="btn btn-primary" style="width:100%;margin-top:12px;">下载安装版 (.exe)</a>
         </div>
       </div>
       <div class="tip-code mono">macOS 公测未公证版本首次打开如提示受损，可执行：xattr -cr /Applications/RustShell.app</div>

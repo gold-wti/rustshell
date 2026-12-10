@@ -32,6 +32,7 @@ export function HostModal({
   const [transport, setTransport] = useState<TransportMode>(
     editingHost?.transport ?? "direct"
   );
+  const [notes, setNotes] = useState(editingHost?.notes ?? "");
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -49,6 +50,7 @@ export function HostModal({
         secret: secret || undefined,
         key_path: authType === "key" ? keyPath.trim() : undefined,
         transport,
+        notes,
       });
       onClose();
     } finally {
@@ -188,6 +190,19 @@ export function HostModal({
               <option value="kcp_fec_accel">KCP+FEC 加速（Phase 2）</option>
               <option value="proxy">代理 / 跳板机（Phase 2）</option>
             </select>
+          </label>
+
+          <label className="block">
+            <span className="mb-1 block text-xs text-zinc-400">
+              主机档案（AI 运维备注，部署后 AI 也会自动记录）
+            </span>
+            <textarea
+              rows={3}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="例如：主站目录 /opt/web，Nginx 反代 3000 端口，Docker Compose 部署，勿动 8080 端口"
+              className="w-full resize-y rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-sky-500"
+            />
           </label>
         </div>
 

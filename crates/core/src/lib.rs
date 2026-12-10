@@ -5,6 +5,5 @@ pub mod model;
 pub use crypto::{Vault, VaultMeta, VaultMode, VaultStatus, VaultStore};
 pub use db::Database;
 pub use model::{
-    AuthType, CommandHistoryEntry, DbConnectionConfig, DbConnectionInput, DbType, HostConfig,
-    HostInput, TransportMode,
+    AuthType, CommandHistoryEntry, HostConfig, HostInput, TransportMode,
 };

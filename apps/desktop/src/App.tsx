@@ -1,63 +1,55 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
-  ArrowDownCircle,
-  Box,
-  Clock,
-  Cpu,
   Crown,
-  Database,
   FolderOpen,
-  Lock,
-  PanelBottom,
+  HelpCircle,
+  LogIn,
+  Menu,
   Plus,
+  RefreshCw,
   Server,
-  ShieldCheck,
-  Sparkles,
+  Settings,
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
 import {
   createGroup,
-  DbConnectionConfig,
-  DbConnectionInput,
-  deleteDbConnection,
   deleteGroup,
   deleteHost,
   HostConfig,
   HostInput,
-  licenseStatus,
-  LicenseStatus,
-  listDbConnections,
   listGroups,
   listHosts,
   mcpGetState,
+  mcpSetActiveHost,
   moveHostGroup,
   renameGroup,
-  saveDbConnection,
   saveHost,
   vaultLock,
   vaultStatus,
   VaultStatus,
 } from "./api/tauri";
 import { check, Update } from "@tauri-apps/plugin-updater";
-import { BottomPanelTab, useAppStore } from "./stores/appStore";
+import { listen } from "@tauri-apps/api/event";
+import { useAppStore } from "./stores/appStore";
+import { useMonitorStore } from "./stores/monitorStore";
 import { TerminalView } from "./components/TerminalView";
 import { HostModal } from "./components/HostModal";
 import { SftpPanel } from "./components/SftpPanel";
 import { MonitorSidebar } from "./components/MonitorSidebar";
 import { HostSidebar } from "./components/HostSidebar";
-import { OpsPanel } from "./components/OpsPanel";
-import { CronPanel } from "./components/CronPanel";
-import { DbSidebar } from "./components/DbSidebar";
-import { DbConnModal } from "./components/DbConnModal";
-import { DbWorkspace } from "./components/DbWorkspace";
-import { DockerWorkspace } from "./components/DockerWorkspace";
 import { McpModal } from "./components/McpModal";
+import { AiActivityPanel } from "./components/AiActivityPanel";
 import { LockScreen } from "./components/LockScreen";
 import { SecurityModal } from "./components/SecurityModal";
 import { LicenseModal } from "./components/LicenseModal";
 import { UpdateModal } from "./components/UpdateModal";
+import {
+  HelpModal,
+  LoginModal,
+  SettingsHubModal,
+} from "./components/AppMenuModals";
 
 export default function App() {
   const {
@@ -65,13 +57,8 @@ export default function App() {
     tabs,
     activeTabId,
     bottomOpen,
-    bottomTab,
-    sftpJumpRequest,
     setHosts,
     openTab,
-    openContainerTab,
-    openDockerWorkspaceTab,
-    openDbTab,
     duplicateTab,
     disconnectTab,
     reconnectTab,
@@ -81,11 +68,8 @@ export default function App() {
     closeAllTabs,
     setActiveTab,
     toggleBottom,
-    setBottomTab,
-    jumpToSftpPath,
   } = useAppStore();
   const [groups, setGroups] = useState<string[]>(["默认分组"]);
-  const [dbConns, setDbConns] = useState<DbConnectionConfig[]>([]);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [modalInitialGroup, setModalInitialGroup] = useState<
@@ -93,15 +77,16 @@ export default function App() {
   >(undefined);
   const [editingHost, setEditingHost] = useState<HostConfig | null>(null);
 
-  const [dbModalOpen, setDbModalOpen] = useState(false);
-  const [editingDb, setEditingDb] = useState<DbConnectionConfig | null>(null);
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [mcpRunning, setMcpRunning] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [licenseModalOpen, setLicenseModalOpen] = useState(false);
-  const [license, setLicense] = useState<LicenseStatus | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [appMenuOpen, setAppMenuOpen] = useState(false);
+  const [settingsHubOpen, setSettingsHubOpen] = useState(false);
+  const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [vaultChecked, setVaultChecked] = useState(false);
   const [vault, setVault] = useState<VaultStatus>({
     password_enabled: false,
@@ -111,11 +96,11 @@ export default function App() {
   });
   const lastActivityRef = useRef<number>(Date.now());
 
-  const [sidebarMode, setSidebarMode] = useState<"hosts" | "monitor" | "db">(
-    "hosts"
-  );
+  const [sidebarMode, setSidebarMode] = useState<"hosts" | "monitor">("hosts");
   const [sidebarWidth, setSidebarWidth] = useState(256);
   const [bottomHeight, setBottomHeight] = useState(256);
+  const [aiPanelOpen, setAiPanelOpen] = useState(true);
+  const [aiPanelWidth, setAiPanelWidth] = useState(280);
   const [tabMenu, setTabMenu] = useState<{
     x: number;
     y: number;
@@ -127,7 +112,9 @@ export default function App() {
     const startX = e.clientX;
     const startW = sidebarWidth;
     const onMove = (ev: MouseEvent) => {
-      setSidebarWidth(Math.min(440, Math.max(200, startW + (ev.clientX - startX))));
+      setSidebarWidth(
+        Math.min(440, Math.max(200, startW + (ev.clientX - startX)))
+      );
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
@@ -142,7 +129,26 @@ export default function App() {
     const startY = e.clientY;
     const startH = bottomHeight;
     const onMove = (ev: MouseEvent) => {
-      setBottomHeight(Math.min(540, Math.max(150, startH - (ev.clientY - startY))));
+      setBottomHeight(
+        Math.min(540, Math.max(150, startH - (ev.clientY - startY)))
+      );
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startResizeAiPanel = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = aiPanelWidth;
+    const onMove = (ev: MouseEvent) => {
+      setAiPanelWidth(
+        Math.min(480, Math.max(220, startW - (ev.clientX - startX)))
+      );
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
@@ -153,8 +159,11 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!tabMenu) return;
-    const close = () => setTabMenu(null);
+    if (!tabMenu && !appMenuOpen) return;
+    const close = () => {
+      setTabMenu(null);
+      setAppMenuOpen(false);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
     };
@@ -164,18 +173,13 @@ export default function App() {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [tabMenu]);
+  }, [tabMenu, appMenuOpen]);
 
   const refreshData = useCallback(async () => {
     try {
-      const [h, g, d] = await Promise.all([
-        listHosts(),
-        listGroups(),
-        listDbConnections(),
-      ]);
+      const [h, g] = await Promise.all([listHosts(), listGroups()]);
       setHosts(h);
       setGroups(g);
-      setDbConns(d);
     } catch {
       // 在纯浏览器预览模式或未解锁时忽略 Tauri IPC 报错
     }
@@ -198,9 +202,6 @@ export default function App() {
     mcpGetState()
       .then((s) => setMcpRunning(s.running))
       .catch(() => {});
-    licenseStatus()
-      .then((l) => setLicense(l))
-      .catch(() => {});
     const updateTimer = window.setTimeout(() => {
       check()
         .then((u) => {
@@ -208,8 +209,22 @@ export default function App() {
         })
         .catch(() => {});
     }, 2000);
-    return () => window.clearTimeout(updateTimer);
-  }, [vaultChecked, vault.unlocked, refreshData]);
+    let unlistenMcp: (() => void) | undefined;
+    listen("mcp-updated", () => {
+      // AI 更新主机档案后自动刷新本地主机列表
+      listHosts()
+        .then((h) => setHosts(h))
+        .catch(() => {});
+    })
+      .then((fn) => {
+        unlistenMcp = fn;
+      })
+      .catch(() => {});
+    return () => {
+      window.clearTimeout(updateTimer);
+      unlistenMcp?.();
+    };
+  }, [vaultChecked, vault.unlocked, refreshData, setHosts]);
 
   const handleManualLock = useCallback(async () => {
     try {
@@ -217,11 +232,9 @@ export default function App() {
       closeAllTabs();
       setHosts([]);
       setGroups(["默认分组"]);
-      setDbConns([]);
       setMcpRunning(false);
       setSecurityModalOpen(false);
       setLicenseModalOpen(false);
-      setLicense(null);
       setMcpModalOpen(false);
       setVault(next);
     } catch {
@@ -231,7 +244,11 @@ export default function App() {
 
   // 闲置自动锁定监听
   useEffect(() => {
-    if (!vault.password_enabled || !vault.unlocked || vault.auto_lock_minutes <= 0) {
+    if (
+      !vault.password_enabled ||
+      !vault.unlocked ||
+      vault.auto_lock_minutes <= 0
+    ) {
       return;
     }
     lastActivityRef.current = Date.now();
@@ -258,42 +275,32 @@ export default function App() {
       events.forEach((ev) => window.removeEventListener(ev, touch));
       window.clearInterval(timer);
     };
-  }, [vault.password_enabled, vault.unlocked, vault.auto_lock_minutes, handleManualLock]);
+  }, [
+    vault.password_enabled,
+    vault.unlocked,
+    vault.auto_lock_minutes,
+    handleManualLock,
+  ]);
 
   const activeTab = tabs.find((t) => t.tabId === activeTabId);
-  const isFullWorkspaceTab =
-    activeTab?.kind === "db" || activeTab?.kind === "docker-workspace";
+  const hostSessionId = activeTab?.sessionId;
+  const activeHostId = activeTab?.host.id ?? null;
 
-  // 根据主机 ID 解析当前存活的 SSH 会话 ID（宿主机重连后自动跟随新会话）
-  const resolveHostSessionId = (hostId?: string, fallback?: string) => {
-    if (hostId) {
-      const liveSsh = tabs.find(
-        (t) =>
-          t.kind === "ssh" &&
-          t.host?.id === hostId &&
-          t.status === "connected" &&
-          t.sessionId
-      );
-      if (liveSsh?.sessionId) return liveSsh.sessionId;
-      // 如果原 fallback 对应的 SSH 会话已关闭，不再复用已失效的 sessionId
-      const stillAlive = tabs.some(
-        (t) =>
-          t.kind === "ssh" &&
-          t.sessionId === fallback &&
-          t.status === "connected"
-      );
-      return stillAlive ? fallback : undefined;
+  useEffect(() => {
+    if (!vaultChecked || !vault.unlocked) return;
+    mcpSetActiveHost(activeHostId).catch(() => {});
+  }, [vaultChecked, vault.unlocked, activeHostId]);
+
+  const pruneMonitorSessions = useMonitorStore((s) => s.pruneSessions);
+  useEffect(() => {
+    const liveIds = new Set<string>();
+    for (const tab of tabs) {
+      if (tab.status !== "closed" && tab.status !== "error" && tab.sessionId) {
+        liveIds.add(tab.sessionId);
+      }
     }
-    return fallback;
-  };
-
-  // 容器终端 / Docker 工作台 Tab 复用宿主机连接提供监控 / SFTP / Docker / Systemd / Cron 能力
-  const hostSessionId =
-    activeTab && activeTab.kind !== "db"
-      ? activeTab.kind === "docker-workspace"
-        ? resolveHostSessionId(activeTab.host?.id, activeTab.parentSessionId)
-        : activeTab.parentSessionId ?? activeTab.sessionId
-      : undefined;
+    pruneMonitorSessions(liveIds);
+  }, [tabs, pruneMonitorSessions]);
 
   const prevHostSessionRef = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -335,16 +342,6 @@ export default function App() {
     await refreshData();
   };
 
-  const handleSaveDbConn = async (input: DbConnectionInput) => {
-    await saveDbConnection(input);
-    await refreshData();
-  };
-
-  const handleDeleteDbConn = async (id: string) => {
-    await deleteDbConnection(id);
-    await refreshData();
-  };
-
   const openNewHostModal = (groupName?: string) => {
     setEditingHost(null);
     setModalInitialGroup(groupName);
@@ -355,16 +352,6 @@ export default function App() {
     setEditingHost(host);
     setModalInitialGroup(host.group_name);
     setModalOpen(true);
-  };
-
-  const openNewDbModal = () => {
-    setEditingDb(null);
-    setDbModalOpen(true);
-  };
-
-  const openEditDbModal = (conn: DbConnectionConfig) => {
-    setEditingDb(conn);
-    setDbModalOpen(true);
   };
 
   if (!vaultChecked) {
@@ -384,7 +371,7 @@ export default function App() {
 
   return (
     <div className="flex h-screen w-screen bg-zinc-950 text-zinc-100">
-      {/* 左侧栏：主机 | 监控 | 数据库 */}
+      {/* 左侧栏：主机 | 监控 */}
       <aside
         style={{ width: sidebarWidth }}
         className="flex shrink-0 flex-col bg-zinc-900/60"
@@ -414,23 +401,10 @@ export default function App() {
               <Activity className="h-3 w-3" />
               <span>监控</span>
             </button>
-            <button
-              onClick={() => setSidebarMode("db")}
-              className={`flex items-center gap-1 rounded px-2 py-1 ${
-                sidebarMode === "db"
-                  ? "bg-zinc-800 text-amber-400"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <Database className="h-3 w-3" />
-              <span>数据库</span>
-            </button>
           </div>
           <button
-            onClick={() =>
-              sidebarMode === "db" ? openNewDbModal() : openNewHostModal()
-            }
-            title={sidebarMode === "db" ? "新建数据库连接" : "新建 SSH 主机"}
+            onClick={() => openNewHostModal()}
+            title="新建 SSH 主机"
             className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
           >
             <Plus className="h-4 w-4" />
@@ -440,16 +414,16 @@ export default function App() {
         {sidebarMode === "monitor" && hostSessionId && activeTab?.host ? (
           <MonitorSidebar
             sessionId={hostSessionId}
+            hostId={activeTab.host.id}
+            hostName={activeTab.host.name}
             hostIp={activeTab.host.host}
-          />
-        ) : sidebarMode === "db" ? (
-          <DbSidebar
-            connections={dbConns}
-            sshHosts={hosts}
-            onOpen={openDbTab}
-            onNew={openNewDbModal}
-            onEdit={openEditDbModal}
-            onDelete={handleDeleteDbConn}
+            hostNotes={
+              hosts.find((h) => h.id === activeTab.host.id)?.notes ??
+              activeTab.host.notes
+            }
+            onNotesSaved={() => {
+              refreshData();
+            }}
           />
         ) : (
           <HostSidebar
@@ -473,7 +447,7 @@ export default function App() {
         className="w-1 shrink-0 cursor-col-resize bg-zinc-800/80 transition-colors hover:bg-sky-500/70"
       />
 
-      {/* 右侧：主工作区（SSH / Docker 终端 / 数据库工作区） + 底部运维面板 */}
+      {/* 右侧：主终端工作区 + 底部 SFTP 文件面板 */}
       <main className="flex min-w-0 flex-1 flex-col">
         {/* 顶部标签栏 */}
         <header className="flex h-11 items-center justify-between border-b border-zinc-800 bg-zinc-900/40 px-2">
@@ -501,31 +475,15 @@ export default function App() {
                 >
                   <span
                     className={`h-2 w-2 rounded-full ${
-                      (tab.kind === "docker-workspace"
-                        ? resolveHostSessionId(
-                            tab.host?.id,
-                            tab.parentSessionId
-                          )
-                          ? "connected"
-                          : "closed"
-                        : tab.status) === "connected"
+                      tab.status === "connected"
                         ? "bg-emerald-400"
                         : tab.status === "error"
                         ? "bg-red-400"
-                        : (tab.kind === "docker-workspace"
-                            ? "closed"
-                            : tab.status) === "closed"
+                        : tab.status === "closed"
                         ? "bg-zinc-500"
                         : "bg-amber-400"
                     }`}
                   />
-                  {(tab.kind === "docker" ||
-                    tab.kind === "docker-workspace") && (
-                    <Box className="h-3.5 w-3.5 text-sky-400" />
-                  )}
-                  {tab.kind === "db" && (
-                    <Database className="h-3.5 w-3.5 text-amber-400" />
-                  )}
                   <span>{tab.title}</span>
                   <button
                     onClick={(e) => {
@@ -541,144 +499,142 @@ export default function App() {
             })}
           </div>
 
-          <div className="flex items-center gap-1.5">
-            {vault.password_enabled && (
-              <button
-                onClick={handleManualLock}
-                title="立即锁定软件并清除内存密钥"
-                className="flex items-center gap-1 rounded-md bg-amber-500/15 px-2.5 py-1 text-xs text-amber-400 hover:bg-amber-500/25"
-              >
-                <Lock className="h-3.5 w-3.5" />
-                <span>锁定</span>
-              </button>
-            )}
-
-            {availableUpdate && (
-              <button
-                onClick={() => setUpdateModalOpen(true)}
-                title={`发现新版本 v${availableUpdate.version}，点击更新`}
-                className="flex items-center gap-1 rounded-md bg-emerald-500/15 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/25"
-              >
-                <ArrowDownCircle className="h-3.5 w-3.5" />
-                <span>更新 v{availableUpdate.version}</span>
-              </button>
-            )}
-
+          <div className="relative flex items-center">
             <button
-              onClick={() => setLicenseModalOpen(true)}
-              title="授权状态、云服务与软件更新"
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
-                license?.cloud_active
-                  ? "bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                  : "bg-sky-500/15 text-sky-300 hover:bg-sky-500/25"
+              onClick={(e) => {
+                e.stopPropagation();
+                setAppMenuOpen((v) => !v);
+              }}
+              title="菜单"
+              className={`relative rounded-md p-1.5 transition-colors ${
+                appMenuOpen
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
               }`}
             >
-              <Crown className="h-3.5 w-3.5" />
-              <span>{license?.cloud_active ? "高级云" : "免费版"}</span>
+              <Menu className="h-4 w-4" />
+              {availableUpdate && (
+                <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              )}
             </button>
 
-            <button
-              onClick={() => setSecurityModalOpen(true)}
-              title="数据加密与启动密码设置"
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
-                vault.password_enabled
-                  ? "bg-sky-500/15 text-sky-400 hover:bg-sky-500/25"
-                  : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
-              }`}
-            >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              <span>安全</span>
-            </button>
-
-            <button
-              onClick={() => setMcpModalOpen(true)}
-              title="MCP Server 设置与权限管理"
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs ${
-                mcpRunning
-                  ? "bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25"
-                  : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  mcpRunning ? "bg-emerald-400" : "bg-zinc-500"
-                }`}
-              />
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>MCP</span>
-            </button>
-
-            {!isFullWorkspaceTab && (
-              <button
-                onClick={toggleBottom}
-                title="展开/收起底部面板"
-                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs ${
-                  bottomOpen
-                    ? "bg-sky-500/15 text-sky-400"
-                    : "text-zinc-400 hover:bg-zinc-800"
-                }`}
+            {appMenuOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-9 z-50 w-44 rounded-lg border border-zinc-700/90 bg-zinc-900 py-1 text-xs text-zinc-200 shadow-2xl"
               >
-                <PanelBottom className="h-3.5 w-3.5" />
-                <span>工具栏</span>
-              </button>
+                <button
+                  onClick={() => {
+                    setAppMenuOpen(false);
+                    setLoginModalOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white"
+                >
+                  <LogIn className="h-3.5 w-3.5" />
+                  <span>登录</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    setAppMenuOpen(false);
+                    setSettingsHubOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white"
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                  <span>设置</span>
+                </button>
+
+                <div className="my-1 border-t border-zinc-800" />
+
+                <button
+                  onClick={() => {
+                    setAppMenuOpen(false);
+                    setUpdateModalOpen(true);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white"
+                >
+                  <span className="flex items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>检查软件更新</span>
+                  </span>
+                  {availableUpdate && (
+                    <span className="rounded bg-emerald-500/20 px-1 py-0.2 font-mono text-[9px] text-emerald-300">
+                      v{availableUpdate.version}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  onClick={() => {
+                    setAppMenuOpen(false);
+                    setHelpModalOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white"
+                >
+                  <HelpCircle className="h-3.5 w-3.5" />
+                  <span>帮助</span>
+                </button>
+
+                <div className="my-1 border-t border-zinc-800" />
+
+                <button
+                  onClick={() => {
+                    setAppMenuOpen(false);
+                    setLicenseModalOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-amber-300 hover:bg-sky-600 hover:text-white"
+                >
+                  <Crown className="h-3.5 w-3.5" />
+                  <span>升级</span>
+                </button>
+              </div>
             )}
           </div>
         </header>
 
-        {/* 主工作区 */}
-        <div className="relative min-h-0 flex-1 bg-zinc-950">
-          {tabs.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-500">
-              <TerminalIcon className="h-10 w-10 text-zinc-700" />
-              <p className="text-sm">双击左侧主机或数据库连接开始工作</p>
-            </div>
-          ) : (
-            tabs.map((tab) =>
-              tab.kind === "db" ? (
-                <DbWorkspace
-                  key={tab.tabId}
-                  tab={tab}
-                  active={tab.tabId === activeTabId}
-                />
-              ) : tab.kind === "docker-workspace" ? (
-                (() => {
-                  const liveSid = resolveHostSessionId(
-                    tab.host?.id,
-                    tab.parentSessionId
-                  );
-                  return (
-                    <DockerWorkspace
-                      key={tab.tabId}
-                      tab={tab}
-                      active={tab.tabId === activeTabId}
-                      liveSessionId={liveSid}
-                      onEnterContainer={
-                        liveSid && tab.host
-                          ? (cid, cname) =>
-                              openContainerTab(tab.host!, liveSid, cid, cname)
-                          : undefined
-                      }
-                      onOpenSftp={
-                        tab.host
-                          ? (path) => jumpToSftpPath(tab.host!.id, path)
-                          : undefined
-                      }
-                    />
-                  );
-                })()
-              ) : (
+        {/* 主工作区：左侧 SSH 终端 + 右侧 AI 操作动态流 */}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="relative min-w-0 flex-1 bg-zinc-950">
+            {tabs.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-500">
+                <TerminalIcon className="h-10 w-10 text-zinc-700" />
+                <p className="text-sm">双击左侧主机开始工作</p>
+              </div>
+            ) : (
+              tabs.map((tab) => (
                 <TerminalView
                   key={tab.tabId}
                   tab={tab}
                   active={tab.tabId === activeTabId}
                 />
-              )
-            )
+              ))
+            )}
+          </div>
+
+          {aiPanelOpen && (
+            <>
+              <div
+                onMouseDown={startResizeAiPanel}
+                className="w-1 shrink-0 cursor-col-resize bg-zinc-800/80 transition-colors hover:bg-sky-500/70"
+              />
+              <aside
+                style={{ width: aiPanelWidth }}
+                className="shrink-0 overflow-hidden"
+              >
+                <AiActivityPanel
+                  activeHostName={activeTab?.host.name}
+                  activeHostIp={activeTab?.host.host}
+                  onOpenSettings={() => setMcpModalOpen(true)}
+                  onRunningChange={setMcpRunning}
+                />
+              </aside>
+            </>
           )}
         </div>
 
-        {/* 底部多功能面板（数据库 / Docker 工作台 Tab 时自动让出全屏高度，支持顶部拖拽调高） */}
-        {!isFullWorkspaceTab && bottomOpen && (
+        {/* 底部 SFTP 文件面板（支持顶部拖拽调高） */}
+        {bottomOpen && (
           <>
             <div
               onMouseDown={startResizeBottom}
@@ -688,64 +644,12 @@ export default function App() {
               style={{ height: bottomHeight }}
               className="flex shrink-0 flex-col bg-zinc-900/60"
             >
-            <div className="flex h-8 shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-900/80 px-2 text-xs">
-              {(
-                [
-                  ["sftp", "文件 (SFTP)", FolderOpen],
-                  ["docker", "Docker", Box],
-                  ["systemd", "Systemd", Cpu],
-                  ["cron", "定时任务", Clock],
-                ] as [BottomPanelTab, string, typeof FolderOpen][]
-              ).map(([key, label, Icon]) => {
-                const active = bottomTab === key;
-                return (
-                  <button
-                    key={key}
-                    onClick={() => setBottomTab(key)}
-                    className={`flex items-center gap-1.5 rounded-t px-2.5 py-1 transition-colors ${
-                      active
-                        ? "border-b-2 border-sky-400 bg-zinc-950/60 text-zinc-100"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {bottomTab === "sftp" ? (
-              <SftpPanel
-                sessionId={hostSessionId}
-                jumpRequest={sftpJumpRequest}
-              />
-            ) : bottomTab === "cron" ? (
-              <CronPanel sessionId={hostSessionId} />
-            ) : (
-              <OpsPanel
-                mode={bottomTab}
-                sessionId={hostSessionId}
-                onEnterContainer={
-                  hostSessionId && activeTab?.host
-                    ? (cid, cname) =>
-                        openContainerTab(
-                          activeTab.host!,
-                          hostSessionId,
-                          cid,
-                          cname
-                        )
-                    : undefined
-                }
-                onOpenDockerWorkspace={
-                  hostSessionId && activeTab?.host
-                    ? () =>
-                        openDockerWorkspaceTab(activeTab.host!, hostSessionId)
-                    : undefined
-                }
-              />
-            )}
-          </section>
+              <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-zinc-800 bg-zinc-900/80 px-3 text-xs text-zinc-200">
+                <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+                <span>文件 (SFTP)</span>
+              </div>
+              <SftpPanel sessionId={hostSessionId} />
+            </section>
           </>
         )}
       </main>
@@ -760,18 +664,6 @@ export default function App() {
             setEditingHost(null);
           }}
           onSubmit={handleSaveHost}
-        />
-      )}
-
-      {dbModalOpen && (
-        <DbConnModal
-          sshHosts={hosts}
-          editing={editingDb}
-          onClose={() => {
-            setDbModalOpen(false);
-            setEditingDb(null);
-          }}
-          onSubmit={handleSaveDbConn}
         />
       )}
 
@@ -791,10 +683,9 @@ export default function App() {
         />
       )}
 
-      {licenseModalOpen && license && (
+      {licenseModalOpen && (
         <LicenseModal
-          status={license}
-          onStatusChange={setLicense}
+          onOpenLogin={() => setLoginModalOpen(true)}
           onCheckUpdate={() => setUpdateModalOpen(true)}
           onClose={() => setLicenseModalOpen(false)}
         />
@@ -808,24 +699,45 @@ export default function App() {
         />
       )}
 
-      {/* 标签栏右键菜单（复刻 FinalShell 7 项操作） */}
+      {settingsHubOpen && (
+        <SettingsHubModal
+          mcpRunning={mcpRunning}
+          vault={vault}
+          bottomOpen={bottomOpen}
+          aiPanelOpen={aiPanelOpen}
+          onToggleBottom={toggleBottom}
+          onToggleAiPanel={() => setAiPanelOpen((v) => !v)}
+          onOpenMcp={() => setMcpModalOpen(true)}
+          onOpenSecurity={() => setSecurityModalOpen(true)}
+          onLockNow={handleManualLock}
+          onClose={() => setSettingsHubOpen(false)}
+        />
+      )}
+
+      {helpModalOpen && (
+        <HelpModal onClose={() => setHelpModalOpen(false)} />
+      )}
+
+      {loginModalOpen && (
+        <LoginModal
+          onClose={() => setLoginModalOpen(false)}
+          onOpenUpgrade={() => setLicenseModalOpen(true)}
+        />
+      )}
+
+      {/* 标签栏右键菜单 */}
       {tabMenu &&
         (() => {
           const targetTab = tabs.find((t) => t.tabId === tabMenu.tabId);
           if (!targetTab) return null;
-          const isDockerWs = targetTab.kind === "docker-workspace";
           const canConnect =
-            !isDockerWs &&
-            (targetTab.status === "closed" || targetTab.status === "error");
+            targetTab.status === "closed" || targetTab.status === "error";
           const canConnectAll = tabs.some(
-            (t) =>
-              t.kind !== "docker-workspace" &&
-              (t.status === "closed" || t.status === "error")
+            (t) => t.status === "closed" || t.status === "error"
           );
           const canDisconnect =
-            !isDockerWs &&
-            (targetTab.status === "connected" ||
-              targetTab.status === "connecting");
+            targetTab.status === "connected" ||
+            targetTab.status === "connecting";
           const canCloseOthers = tabs.length > 1;
           return (
             <div
@@ -834,12 +746,11 @@ export default function App() {
               className="fixed z-50 w-40 rounded-lg border border-zinc-700/90 bg-zinc-900 py-1 text-xs text-zinc-200 shadow-2xl"
             >
               <button
-                disabled={isDockerWs}
                 onClick={() => {
                   duplicateTab(targetTab.tabId);
                   setTabMenu(null);
                 }}
-                className="flex w-full items-center px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-zinc-200"
+                className="flex w-full items-center px-3 py-1.5 text-left hover:bg-sky-600 hover:text-white"
               >
                 复制标签
               </button>

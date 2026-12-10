@@ -37,12 +37,18 @@ impl Drop for LocalTunnel {
     }
 }
 
-/// 客户端 SSH 回调（TOFU 服务器指纹校验，异常变更时拦截并附带清晰错误提示）
+/// 客户端 SSH 回调（TOFU 服务器指纹校验 + 记录协商后的抗量子密钥交换算法）
 pub struct ClientHandler {
     host: String,
     port: u16,
     db: Arc<Database>,
     fingerprint_err: Arc<std::sync::Mutex<Option<String>>>,
+    negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+pub fn is_post_quantum_kex(kex: &str) -> bool {
+    let lower = kex.to_ascii_lowercase();
+    lower.contains("mlkem") || lower.contains("sntrup")
 }
 
 impl client::Handler for ClientHandler {
@@ -50,11 +56,17 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        let fp = server_public_key
-            .fingerprint(russh::keys::HashAlg::Sha256)
-            .to_string();
+        let fp = match server_public_key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => {
+                key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+            }
+            russh::keys::PublicKeyOrCertificate::Certificate(cert) => cert
+                .public_key()
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string(),
+        };
         match self.db.verify_or_trust_host_key(&self.host, self.port, &fp) {
             Ok(()) => Ok(true),
             Err(e) => {
@@ -63,12 +75,39 @@ impl client::Handler for ClientHandler {
             }
         }
     }
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        *self.negotiated_kex.lock().unwrap() = Some(names.kex.as_ref().to_string());
+        Ok(())
+    }
 }
 
 fn default_ssh_config() -> Arc<client::Config> {
     let mut cfg = client::Config::default();
     cfg.keepalive_interval = Some(Duration::from_secs(30));
     cfg.keepalive_max = 3;
+    // 显式将 NIST FIPS 203 ML-KEM 混合抗量子算法与 OpenSSH sntrup 排在密钥交换最前，自动向后兼容经典算法
+    let mut preferred = russh::Preferred::default();
+    preferred.kex = std::borrow::Cow::Owned(vec![
+        russh::kex::MLKEM768X25519_SHA256,
+        russh::kex::MLKEM768NISTP256_SHA256,
+        russh::kex::MLKEM1024NISTP384_SHA384,
+        russh::kex::SNTRUP761X25519_SHA512,
+        russh::kex::CURVE25519,
+        russh::kex::CURVE25519_PRE_RFC_8731,
+        russh::kex::ECDH_SHA2_NISTP256,
+        russh::kex::ECDH_SHA2_NISTP384,
+        russh::kex::ECDH_SHA2_NISTP521,
+        russh::kex::DH_G16_SHA512,
+        russh::kex::DH_G14_SHA256,
+        russh::kex::DH_GEX_SHA256,
+    ]);
+    cfg.preferred = preferred;
     Arc::new(cfg)
 }
 
@@ -88,6 +127,8 @@ pub struct SshSessionHandle {
     sftp: OnceCell<Arc<SftpSession>>,
     /// 监控差值计算状态（CPU / 网卡速率）
     monitor_state: Mutex<MonitorState>,
+    /// 本次连接协商后的密钥交换算法名称（如 mlkem768x25519-sha256）
+    negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl SshSessionHandle {
@@ -165,15 +206,24 @@ impl SessionManager {
         }
     }
 
-    fn make_handler(&self, host: &HostConfig) -> (ClientHandler, Arc<std::sync::Mutex<Option<String>>>) {
+    fn make_handler(
+        &self,
+        host: &HostConfig,
+    ) -> (
+        ClientHandler,
+        Arc<std::sync::Mutex<Option<String>>>,
+        Arc<std::sync::Mutex<Option<String>>>,
+    ) {
         let fp_err = Arc::new(std::sync::Mutex::new(None));
+        let negotiated_kex = Arc::new(std::sync::Mutex::new(None));
         let handler = ClientHandler {
             host: host.host.clone(),
             port: host.port,
             db: Arc::clone(&self.db),
             fingerprint_err: Arc::clone(&fp_err),
+            negotiated_kex: Arc::clone(&negotiated_kex),
         };
-        (handler, fp_err)
+        (handler, fp_err, negotiated_kex)
     }
 
     /// 建立 SSH 连接并打开 PTY 终端，终端输出通过回调实时推送给前端 Channel
@@ -190,7 +240,7 @@ impl SessionManager {
     {
         let stream = connect_stream(&host.transport, &host.host, host.port).await?;
         let config = default_ssh_config();
-        let (handler, fp_err) = self.make_handler(host);
+        let (handler, fp_err, negotiated_kex) = self.make_handler(host);
         let mut handle = match client::connect_stream(config, stream, handler).await {
             Ok(h) => h,
             Err(e) => {
@@ -284,6 +334,7 @@ impl SessionManager {
             handle: handle_arc,
             sftp: OnceCell::new(),
             monitor_state: Mutex::new(MonitorState::default()),
+            negotiated_kex,
         });
         self.sessions.insert(session_id.clone(), session);
         Ok(session_id)
@@ -468,23 +519,50 @@ impl SessionManager {
         local_path: &str,
         remote_dir: &str,
     ) -> Result<u64> {
+        let (total, _, _) = self
+            .sftp_pack_upload_filtered(session_id, local_path, remote_dir, &[])
+            .await?;
+        Ok(total)
+    }
+
+    /// 带排除列表的打包上传（如忽略 node_modules / .git / target），自动创建远端目录并解压
+    pub async fn sftp_pack_upload_filtered(
+        &self,
+        session_id: &str,
+        local_path: &str,
+        remote_dir: &str,
+        excludes: &[String],
+    ) -> Result<(u64, usize, usize)> {
         let local = std::path::PathBuf::from(local_path);
-        let archive_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let name = local
-                .file_name()
-                .ok_or_else(|| anyhow!("invalid local path"))?
-                .to_os_string();
-            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            let mut builder = tar::Builder::new(encoder);
-            if local.is_dir() {
-                builder.append_dir_all(&name, &local)?;
-            } else {
-                builder.append_path_with_name(&local, &name)?;
-            }
-            let encoder = builder.into_inner()?;
-            Ok(encoder.finish()?)
-        })
-        .await??;
+        let excludes_owned: Vec<String> = excludes.to_vec();
+        let (archive_bytes, included, skipped) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, usize, usize)> {
+                let name = local
+                    .file_name()
+                    .ok_or_else(|| anyhow!("invalid local path"))?
+                    .to_os_string();
+                let encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                let mut builder = tar::Builder::new(encoder);
+                let mut included = 0usize;
+                let mut skipped = 0usize;
+                if local.is_dir() {
+                    append_dir_filtered(
+                        &mut builder,
+                        &local,
+                        std::path::Path::new(&name),
+                        &excludes_owned,
+                        &mut included,
+                        &mut skipped,
+                    )?;
+                } else {
+                    builder.append_path_with_name(&local, &name)?;
+                    included = 1;
+                }
+                let encoder = builder.into_inner()?;
+                Ok((encoder.finish()?, included, skipped))
+            })
+            .await??;
 
         let total = archive_bytes.len() as u64;
         let session = self
@@ -493,7 +571,8 @@ impl SessionManager {
             .ok_or_else(|| anyhow!("session not found: {session_id}"))?
             .clone();
 
-        let cmd = format!("tar -xzf - -C {}", sftp::shell_quote(remote_dir));
+        let q_dir = sftp::shell_quote(remote_dir);
+        let cmd = format!("mkdir -p {q_dir} && tar -xzf - -C {q_dir}");
         let mut channel = session.handle.channel_open_session().await?;
         channel.exec(true, cmd).await?;
 
@@ -518,7 +597,7 @@ impl SessionManager {
                 return Err(anyhow!("远端解压失败 (code {code}): {err}"));
             }
         }
-        Ok(total)
+        Ok((total, included, skipped))
     }
 
     /// 打包下载：远端 tar.gz 压缩流式传回本地并自动解压到目标目录
@@ -594,7 +673,12 @@ impl SessionManager {
         let raw = session.exec_command(COLLECT_METRICS_CMD).await?;
         let rtt_ms = start.elapsed().as_millis() as u64;
         let mut state = session.monitor_state.lock().await;
-        Ok(state.parse_metrics(&raw, rtt_ms))
+        let mut metrics = state.parse_metrics(&raw, rtt_ms);
+        if let Some(kex) = session.negotiated_kex.lock().unwrap().clone() {
+            metrics.post_quantum = is_post_quantum_kex(&kex);
+            metrics.kex_algorithm = kex;
+        }
+        Ok(metrics)
     }
 
     pub async fn system_info(&self, session_id: &str) -> Result<SystemInfo> {
@@ -992,6 +1076,7 @@ impl SessionManager {
             handle: Arc::clone(&parent.handle),
             sftp: OnceCell::new(),
             monitor_state: Mutex::new(MonitorState::default()),
+            negotiated_kex: Arc::clone(&parent.negotiated_kex),
         });
         self.sessions.insert(session_id.clone(), session);
         Ok(session_id)
@@ -1115,24 +1200,55 @@ impl SessionManager {
         Ok(())
     }
 
-    /// 复用已有该主机的活跃会话；若当前未连接则静默建立一条后台 SSH 连接（供 MCP 调用）
+    /// 返回当前已连接且存活的主机 ID 集合（供 MCP 展示在线状态）
+    pub fn connected_host_ids(&self) -> std::collections::HashSet<String> {
+        self.sessions
+            .iter()
+            .filter(|e| !e.value().handle.is_closed())
+            .map(|e| e.value().host_id.clone())
+            .collect()
+    }
+
+    /// 主动剔除指定主机的已失效/僵死会话，触发下次调用时静默重连
+    pub async fn evict_host_sessions(&self, host_id: &str) {
+        let ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|e| e.value().host_id == host_id)
+            .map(|e| e.key().clone())
+            .collect();
+        for id in ids {
+            let _ = self.disconnect(&id).await;
+        }
+    }
+
+    /// 复用已有该主机的活跃会话（自动清理已断开的僵尸连接）；若未连接则静默建立后台 SSH 连接
     pub async fn ensure_host_session(
         &self,
         host: &HostConfig,
         secret: Option<String>,
     ) -> Result<SessionId> {
-        if let Some(existing) = self
-            .sessions
-            .iter()
-            .find(|e| e.value().host_id == host.id)
-            .map(|e| e.key().clone())
-        {
+        let mut dead_ids = Vec::new();
+        let mut alive_id = None;
+        for entry in self.sessions.iter() {
+            if entry.value().host_id == host.id {
+                if entry.value().handle.is_closed() {
+                    dead_ids.push(entry.key().clone());
+                } else if alive_id.is_none() {
+                    alive_id = Some(entry.key().clone());
+                }
+            }
+        }
+        for id in dead_ids {
+            self.sessions.remove(&id);
+        }
+        if let Some(existing) = alive_id {
             return Ok(existing);
         }
 
         let stream = connect_stream(&host.transport, &host.host, host.port).await?;
         let config = default_ssh_config();
-        let (handler, fp_err) = self.make_handler(host);
+        let (handler, fp_err, negotiated_kex) = self.make_handler(host);
         let mut handle = match client::connect_stream(config, stream, handler).await {
             Ok(h) => h,
             Err(e) => {
@@ -1179,6 +1295,7 @@ impl SessionManager {
             handle: Arc::new(handle),
             sftp: OnceCell::new(),
             monitor_state: Mutex::new(MonitorState::default()),
+            negotiated_kex,
         });
         self.sessions.insert(session_id.clone(), session);
         Ok(session_id)
@@ -1243,9 +1360,125 @@ impl SessionManager {
             ))
         };
 
-        tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(1, 120)), fut)
+        tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(1, 300)), fut)
             .await
             .map_err(|_| anyhow!("命令执行超时（>{timeout_secs}s）"))?
+    }
+
+    /// 执行远程命令并向 stdin 写入数据（用于 sudo -S 安全传密等场景，密码不出现在命令行）
+    pub async fn exec_with_stdin(
+        &self,
+        session_id: &str,
+        cmd: &str,
+        stdin_data: &[u8],
+        timeout_secs: u64,
+        max_bytes: usize,
+    ) -> Result<(String, String, Option<u32>, bool)> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+
+        let fut = async {
+            let mut channel = session.handle.channel_open_session().await?;
+            channel.exec(true, cmd).await?;
+            for chunk in stdin_data.chunks(32 * 1024) {
+                channel.data(chunk).await?;
+            }
+            channel.eof().await?;
+
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_code = None;
+            let mut truncated = false;
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } => {
+                        if stdout.len() < max_bytes {
+                            let remain = max_bytes - stdout.len();
+                            stdout.extend_from_slice(&data[..data.len().min(remain)]);
+                            if data.len() > remain {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    russh::ChannelMsg::ExtendedData { data, .. } => {
+                        if stderr.len() < max_bytes {
+                            let remain = max_bytes - stderr.len();
+                            stderr.extend_from_slice(&data[..data.len().min(remain)]);
+                            if data.len() > remain {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    russh::ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            Ok::<_, anyhow::Error>((
+                String::from_utf8_lossy(&stdout).into_owned(),
+                String::from_utf8_lossy(&stderr).into_owned(),
+                exit_code,
+                truncated,
+            ))
+        };
+
+        tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(1, 300)), fut)
+            .await
+            .map_err(|_| anyhow!("命令执行超时（>{timeout_secs}s）"))?
+    }
+
+    /// 流式执行远程长任务，实时回调输出并支持取消信号（供 MCP 后台任务使用）
+    pub async fn exec_stream<F>(
+        &self,
+        session_id: &str,
+        cmd: &str,
+        mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+        mut on_chunk: F,
+    ) -> Result<Option<u32>>
+    where
+        F: FnMut(&str) + Send,
+    {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found: {session_id}"))?
+            .clone();
+
+        let mut channel = session.handle.channel_open_session().await?;
+        channel.exec(true, cmd).await?;
+        let mut exit_code = None;
+
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = channel.close().await;
+                    return Err(anyhow!("任务已被取消"));
+                }
+                msg = channel.wait() => {
+                    match msg {
+                        Some(russh::ChannelMsg::Data { data })
+                        | Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                            let text = String::from_utf8_lossy(&data);
+                            on_chunk(&text);
+                        }
+                        Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                            exit_code = Some(exit_status);
+                        }
+                        Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(exit_code)
     }
 
     /// 打开本地随机端口 -> 远程 target_host:target_port 的 SSH 隧道（优先复用已连上的 SSH 会话）
@@ -1266,7 +1499,7 @@ impl SessionManager {
         } else {
             let stream = connect_stream(&host.transport, &host.host, host.port).await?;
             let config = default_ssh_config();
-            let (handler, fp_err) = self.make_handler(host);
+            let (handler, fp_err, _kex) = self.make_handler(host);
             let mut h = match client::connect_stream(config, stream, handler).await {
                 Ok(h) => h,
                 Err(e) => {
@@ -1341,5 +1574,50 @@ impl SessionManager {
             local_port,
             _shutdown_tx: Some(shutdown_tx),
         })
+    }
+}
+
+fn append_dir_filtered<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    src_dir: &std::path::Path,
+    archive_prefix: &std::path::Path,
+    excludes: &[String],
+    included: &mut usize,
+    skipped: &mut usize,
+) -> Result<()> {
+    builder.append_dir(archive_prefix, src_dir)?;
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if excludes.iter().any(|ex| ex == name_str.as_ref()) {
+            *skipped += 1;
+            continue;
+        }
+        let path = entry.path();
+        let rel = archive_prefix.join(&file_name);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            append_dir_filtered(builder, &path, &rel, excludes, included, skipped)?;
+        } else if meta.is_file() {
+            builder.append_path_with_name(&path, &rel)?;
+            *included += 1;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_post_quantum_kex_preferred_first() {
+        let cfg = default_ssh_config();
+        let first = cfg.preferred.kex.first().expect("kex list not empty");
+        assert_eq!(first.as_ref(), "mlkem768x25519-sha256");
+        assert!(is_post_quantum_kex("mlkem768x25519-sha256"));
+        assert!(is_post_quantum_kex("sntrup761x25519-sha512@openssh.com"));
+        assert!(!is_post_quantum_kex("curve25519-sha256"));
     }
 }

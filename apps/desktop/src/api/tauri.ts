@@ -62,6 +62,7 @@ export interface HostConfig {
   auth_type: AuthType;
   key_path?: string | null;
   transport: TransportMode;
+  notes?: string | null;
   updated_at: number;
 }
 
@@ -76,6 +77,7 @@ export interface HostInput {
   secret?: string;
   key_path?: string;
   transport?: TransportMode;
+  notes?: string;
 }
 
 export async function listHosts(): Promise<HostConfig[]> {
@@ -121,6 +123,13 @@ export async function moveHostGroup(
   groupName: string
 ): Promise<void> {
   return invoke<void>("host_move_group", { hostId, groupName });
+}
+
+export async function updateHostNotes(
+  hostId: string,
+  notes: string | null
+): Promise<HostConfig> {
+  return invoke<HostConfig>("host_update_notes", { hostId, notes });
 }
 
 export async function connectSsh(
@@ -316,6 +325,7 @@ export interface DiskStat {
   mount: string;
   avail_kb: number;
   total_kb: number;
+  inode_percent?: number | null;
 }
 
 export interface TcpSummary {
@@ -334,17 +344,27 @@ export interface ListeningPort {
 export interface ServerMetrics {
   uptime_secs: number;
   load_avg: [number, number, number];
+  cpu_cores: number;
   cpu_percent: number;
+  cpu_user_percent: number;
+  cpu_sys_percent: number;
+  cpu_iowait_percent: number;
+  cpu_steal_percent: number;
   mem_used_kb: number;
+  mem_cache_kb: number;
   mem_total_kb: number;
   swap_used_kb: number;
   swap_total_kb: number;
+  disk_read_bytes_per_sec: number;
+  disk_write_bytes_per_sec: number;
   processes: ProcessStat[];
   interfaces: NetInterfaceStat[];
   disks: DiskStat[];
   tcp: TcpSummary;
   listening_ports: ListeningPort[];
   rtt_ms: number;
+  kex_algorithm: string;
+  post_quantum: boolean;
 }
 
 export interface SystemInfo {
@@ -366,485 +386,6 @@ export async function monitorSystemInfo(sessionId: string): Promise<SystemInfo> 
   return invoke<SystemInfo>("monitor_system_info", { sessionId });
 }
 
-export interface DockerContainer {
-  id: string;
-  name: string;
-  image: string;
-  state: string;
-  status: string;
-  ports: string;
-  ip: string;
-  compose_project: string;
-  created: string;
-  networks: string;
-}
-
-export interface DockerListResult {
-  available: boolean;
-  message?: string | null;
-  containers: DockerContainer[];
-}
-
-export interface DockerContainerStat {
-  id: string;
-  name: string;
-  cpu_perc: string;
-  mem_usage: string;
-  mem_perc: string;
-  net_io: string;
-  block_io: string;
-}
-
-export interface DockerImage {
-  id: string;
-  repository: string;
-  tag: string;
-  size: string;
-  created_since: string;
-}
-
-export interface DockerComposeProject {
-  name: string;
-  status: string;
-  config_files: string;
-}
-
-export interface DockerComposeListResult {
-  available: boolean;
-  message?: string | null;
-  projects: DockerComposeProject[];
-}
-
-export interface DockerNetwork {
-  id: string;
-  name: string;
-  driver: string;
-  scope: string;
-}
-
-export interface DockerVolume {
-  name: string;
-  driver: string;
-  mountpoint: string;
-}
-
-export interface DockerDfItem {
-  kind: string;
-  total_count: string;
-  active: string;
-  size: string;
-  reclaimable: string;
-}
-
-export interface DockerOverview {
-  version: string;
-  df: DockerDfItem[];
-}
-
-export interface DockerRunInput {
-  name: string;
-  image: string;
-  restart_policy: string;
-  ports: string[];
-  volumes: string[];
-  envs: string[];
-  network: string;
-  privileged?: boolean;
-  command?: string;
-}
-
-export interface SystemdUnit {
-  unit: string;
-  load: string;
-  active: string;
-  sub: string;
-  description: string;
-}
-
-export interface SystemdListResult {
-  available: boolean;
-  message?: string | null;
-  units: SystemdUnit[];
-}
-
-export async function opsDockerList(
-  sessionId: string
-): Promise<DockerListResult> {
-  return invoke<DockerListResult>("ops_docker_list", { sessionId });
-}
-
-export async function opsDockerAction(
-  sessionId: string,
-  containerId: string,
-  action: "start" | "stop" | "restart"
-): Promise<void> {
-  return invoke<void>("ops_docker_action", { sessionId, containerId, action });
-}
-
-export async function opsDockerExecTab(
-  parentSessionId: string,
-  containerId: string,
-  cols: number,
-  rows: number,
-  onData: (chunk: Uint8Array) => void
-): Promise<string> {
-  const channel = new Channel<ArrayBuffer | number[]>();
-  channel.onmessage = (payload) => {
-    const bytes =
-      payload instanceof ArrayBuffer
-        ? new Uint8Array(payload)
-        : new Uint8Array(payload);
-    onData(bytes);
-  };
-  return invoke<string>("ops_docker_exec_tab", {
-    parentSessionId,
-    containerId,
-    cols,
-    rows,
-    onData: channel,
-  });
-}
-
-export async function dockerStats(
-  sessionId: string
-): Promise<DockerContainerStat[]> {
-  return invoke<DockerContainerStat[]>("docker_stats", { sessionId });
-}
-
-export type DockerContainerAction =
-  | "start"
-  | "stop"
-  | "restart"
-  | "pause"
-  | "unpause"
-  | "kill"
-  | "rm";
-
-export async function dockerBatchAction(
-  sessionId: string,
-  ids: string[],
-  action: DockerContainerAction,
-  force = false,
-  removeVolumes = false
-): Promise<void> {
-  return invoke<void>("docker_batch_action", {
-    sessionId,
-    ids,
-    action,
-    force,
-    removeVolumes,
-  });
-}
-
-export async function dockerInspect(
-  sessionId: string,
-  containerId: string
-): Promise<string> {
-  return invoke<string>("docker_inspect", { sessionId, containerId });
-}
-
-export async function dockerRun(
-  sessionId: string,
-  input: DockerRunInput
-): Promise<string> {
-  return invoke<string>("docker_run", { sessionId, input });
-}
-
-export async function dockerPruneContainers(
-  sessionId: string
-): Promise<string> {
-  return invoke<string>("docker_prune_containers", { sessionId });
-}
-
-export async function dockerListImages(
-  sessionId: string
-): Promise<DockerImage[]> {
-  return invoke<DockerImage[]>("docker_list_images", { sessionId });
-}
-
-export async function dockerPullImage(
-  sessionId: string,
-  image: string
-): Promise<string> {
-  return invoke<string>("docker_pull_image", { sessionId, image });
-}
-
-export async function dockerRemoveImage(
-  sessionId: string,
-  imageId: string,
-  force = false
-): Promise<void> {
-  return invoke<void>("docker_remove_image", { sessionId, imageId, force });
-}
-
-export async function dockerPruneImages(sessionId: string): Promise<string> {
-  return invoke<string>("docker_prune_images", { sessionId });
-}
-
-export async function dockerListCompose(
-  sessionId: string
-): Promise<DockerComposeListResult> {
-  return invoke<DockerComposeListResult>("docker_list_compose", { sessionId });
-}
-
-export type DockerComposeAction =
-  | "up"
-  | "down"
-  | "restart"
-  | "stop"
-  | "start"
-  | "pull";
-
-export async function dockerComposeAction(
-  sessionId: string,
-  configFile: string,
-  action: DockerComposeAction
-): Promise<string> {
-  return invoke<string>("docker_compose_action", {
-    sessionId,
-    configFile,
-    action,
-  });
-}
-
-export async function dockerListNetworks(
-  sessionId: string
-): Promise<DockerNetwork[]> {
-  return invoke<DockerNetwork[]>("docker_list_networks", { sessionId });
-}
-
-export async function dockerCreateNetwork(
-  sessionId: string,
-  name: string,
-  driver = "bridge"
-): Promise<void> {
-  return invoke<void>("docker_create_network", { sessionId, name, driver });
-}
-
-export async function dockerRemoveNetwork(
-  sessionId: string,
-  id: string
-): Promise<void> {
-  return invoke<void>("docker_remove_network", { sessionId, id });
-}
-
-export async function dockerPruneNetworks(sessionId: string): Promise<string> {
-  return invoke<string>("docker_prune_networks", { sessionId });
-}
-
-export async function dockerListVolumes(
-  sessionId: string
-): Promise<DockerVolume[]> {
-  return invoke<DockerVolume[]>("docker_list_volumes", { sessionId });
-}
-
-export async function dockerCreateVolume(
-  sessionId: string,
-  name: string
-): Promise<void> {
-  return invoke<void>("docker_create_volume", { sessionId, name });
-}
-
-export async function dockerRemoveVolume(
-  sessionId: string,
-  name: string
-): Promise<void> {
-  return invoke<void>("docker_remove_volume", { sessionId, name });
-}
-
-export async function dockerPruneVolumes(sessionId: string): Promise<string> {
-  return invoke<string>("docker_prune_volumes", { sessionId });
-}
-
-export async function dockerOverview(
-  sessionId: string
-): Promise<DockerOverview> {
-  return invoke<DockerOverview>("docker_overview", { sessionId });
-}
-
-export async function dockerRename(
-  sessionId: string,
-  containerId: string,
-  newName: string
-): Promise<void> {
-  return invoke<void>("docker_rename", { sessionId, containerId, newName });
-}
-
-export async function dockerEnsureDir(
-  sessionId: string,
-  path: string
-): Promise<void> {
-  return invoke<void>("docker_ensure_dir", { sessionId, path });
-}
-
-export async function dockerRestartDaemon(sessionId: string): Promise<void> {
-  return invoke<void>("docker_restart_daemon", { sessionId });
-}
-
-export async function opsSystemdList(
-  sessionId: string
-): Promise<SystemdListResult> {
-  return invoke<SystemdListResult>("ops_systemd_list", { sessionId });
-}
-
-export async function opsSystemdAction(
-  sessionId: string,
-  unit: string,
-  action: "start" | "stop" | "restart" | "reload"
-): Promise<void> {
-  return invoke<void>("ops_systemd_action", { sessionId, unit, action });
-}
-
-export async function opsLogStreamStart(
-  sessionId: string,
-  kind: "docker" | "systemd",
-  target: string,
-  onChunk: (text: string) => void,
-  options?: { tail?: number; timestamps?: boolean }
-): Promise<string> {
-  const channel = new Channel<string>();
-  channel.onmessage = (chunk) => onChunk(chunk);
-  return invoke<string>("ops_log_stream_start", {
-    sessionId,
-    kind,
-    target,
-    tail: options?.tail ?? 200,
-    timestamps: options?.timestamps ?? false,
-    onChunk: channel,
-  });
-}
-
-export async function opsLogStreamStop(streamId: string): Promise<void> {
-  return invoke<void>("ops_log_stream_stop", { streamId });
-}
-
-export interface CronJob {
-  line_index: number;
-  enabled: boolean;
-  schedule: string;
-  command: string;
-}
-
-export interface CrontabResult {
-  available: boolean;
-  message?: string | null;
-  jobs: CronJob[];
-  raw: string;
-}
-
-export async function opsCronList(sessionId: string): Promise<CrontabResult> {
-  return invoke<CrontabResult>("ops_cron_list", { sessionId });
-}
-
-export async function opsCronSave(
-  sessionId: string,
-  content: string
-): Promise<void> {
-  return invoke<void>("ops_cron_save", { sessionId, content });
-}
-
-export type DbType = "mysql" | "postgres" | "redis";
-
-export interface DbConnectionConfig {
-  id: string;
-  name: string;
-  db_type: DbType;
-  host: string;
-  port: number;
-  username: string;
-  default_db?: string | null;
-  ssh_host_id?: string | null;
-  updated_at: number;
-}
-
-export interface DbConnectionInput {
-  id?: string;
-  name: string;
-  db_type: DbType;
-  host: string;
-  port: number;
-  username: string;
-  password?: string;
-  default_db?: string;
-  ssh_host_id?: string;
-}
-
-export interface TableInfo {
-  name: string;
-  table_type: string;
-  rows_estimate?: number | null;
-  comment?: string | null;
-}
-
-export interface ColumnSchema {
-  name: string;
-  data_type: string;
-  nullable: boolean;
-  key: string;
-  default_value?: string | null;
-  comment?: string | null;
-}
-
-export interface QueryResult {
-  columns: string[];
-  rows: unknown[][];
-  affected_rows: number;
-  elapsed_ms: number;
-}
-
-export async function listDbConnections(): Promise<DbConnectionConfig[]> {
-  return invoke<DbConnectionConfig[]>("db_conn_list");
-}
-
-export async function saveDbConnection(
-  input: DbConnectionInput
-): Promise<DbConnectionConfig> {
-  return invoke<DbConnectionConfig>("db_conn_save", { input });
-}
-
-export async function deleteDbConnection(id: string): Promise<void> {
-  return invoke<void>("db_conn_delete", { id });
-}
-
-export async function dbConnect(connId: string): Promise<string> {
-  return invoke<string>("db_connect", { connId });
-}
-
-export async function dbDisconnect(dbSessionId: string): Promise<void> {
-  return invoke<void>("db_disconnect", { dbSessionId });
-}
-
-export async function dbListDatabases(dbSessionId: string): Promise<string[]> {
-  return invoke<string[]>("db_list_databases", { dbSessionId });
-}
-
-export async function dbListTables(
-  dbSessionId: string,
-  database: string
-): Promise<TableInfo[]> {
-  return invoke<TableInfo[]>("db_list_tables", { dbSessionId, database });
-}
-
-export async function dbTableSchema(
-  dbSessionId: string,
-  database: string,
-  table: string
-): Promise<ColumnSchema[]> {
-  return invoke<ColumnSchema[]>("db_table_schema", {
-    dbSessionId,
-    database,
-    table,
-  });
-}
-
-export async function dbExecuteSql(
-  dbSessionId: string,
-  database: string | null,
-  sql: string
-): Promise<QueryResult> {
-  return invoke<QueryResult>("db_execute_sql", { dbSessionId, database, sql });
-}
-
 export interface McpPermissions {
   read_hosts_monitor: boolean;
   ssh_exec: boolean;
@@ -852,8 +393,6 @@ export interface McpPermissions {
   sftp_write: boolean;
   ops_read: boolean;
   ops_write: boolean;
-  db_read: boolean;
-  db_write: boolean;
 }
 
 export interface McpConfig {
@@ -870,7 +409,18 @@ export interface McpAuditEntry {
   target: string;
   status: "ok" | "denied" | "error";
   detail: string;
+  args_summary: string;
+  output_preview: string;
+  est_tokens: number;
   elapsed_ms: number;
+}
+
+export interface McpActiveCall {
+  id: string;
+  started_at_ms: number;
+  tool: string;
+  target: string;
+  args_summary: string;
 }
 
 export interface McpStateSnapshot {
@@ -878,6 +428,7 @@ export interface McpStateSnapshot {
   bound_port?: number | null;
   endpoint: string;
   config: McpConfig;
+  active_calls: McpActiveCall[];
   audit_logs: McpAuditEntry[];
 }
 
@@ -901,6 +452,10 @@ export async function mcpStop(): Promise<McpStateSnapshot> {
 
 export async function mcpClearLogs(): Promise<McpStateSnapshot> {
   return invoke<McpStateSnapshot>("mcp_clear_logs");
+}
+
+export async function mcpSetActiveHost(hostId: string | null): Promise<void> {
+  return invoke<void>("mcp_set_active_host", { hostId });
 }
 
 export type LicenseFeature =

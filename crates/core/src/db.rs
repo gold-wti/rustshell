@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::crypto::{secure_remove_file, set_owner_only_permissions, Vault};
-use crate::model::{
-    AuthType, DbConnectionConfig, DbConnectionInput, DbType, HostConfig, HostInput, TransportMode,
-};
+use crate::model::{AuthType, HostConfig, HostInput, TransportMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HostPayload {
@@ -24,23 +22,13 @@ struct HostPayload {
     secret: Option<String>,
     key_path: Option<String>,
     transport: TransportMode,
+    #[serde(default)]
+    notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GroupPayload {
     name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DbConnPayload {
-    name: String,
-    db_type: DbType,
-    host: String,
-    port: u16,
-    username: String,
-    password: Option<String>,
-    default_db: Option<String>,
-    ssh_host_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,12 +61,6 @@ CREATE TABLE IF NOT EXISTS hosts_enc (
 CREATE TABLE IF NOT EXISTS host_groups_enc (
     id          TEXT PRIMARY KEY,
     name_hash   TEXT NOT NULL UNIQUE,
-    payload_enc BLOB NOT NULL,
-    updated_at  INTEGER NOT NULL,
-    deleted_at  INTEGER
-);
-CREATE TABLE IF NOT EXISTS db_connections_enc (
-    id          TEXT PRIMARY KEY,
     payload_enc BLOB NOT NULL,
     updated_at  INTEGER NOT NULL,
     deleted_at  INTEGER
@@ -217,6 +199,7 @@ impl Database {
                 auth_type: p.auth_type,
                 key_path: p.key_path,
                 transport: p.transport,
+                notes: p.notes,
                 updated_at,
             });
         }
@@ -234,20 +217,33 @@ impl Database {
         let transport = input.transport.unwrap_or(TransportMode::Direct);
         let conn = self.conn.lock().unwrap();
 
-        // 若编辑时未传新密码/私钥，保留原记录的密文凭据
-        let existing_secret: Option<String> = conn
+        // 若编辑时未传新密码/私钥，保留原记录的密文凭据；若未传 notes 也保留原档案
+        let existing_payload: Option<HostPayload> = conn
             .query_row(
                 "SELECT payload_enc FROM hosts_enc WHERE id = ?1",
                 params![id],
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .ok()
-            .and_then(|blob| self.decrypt_json::<HostPayload>(&blob, &id).ok())
-            .and_then(|p| p.secret);
+            .and_then(|blob| self.decrypt_json::<HostPayload>(&blob, &id).ok());
+
+        let existing_secret = existing_payload.as_ref().and_then(|p| p.secret.clone());
+        let existing_notes = existing_payload.and_then(|p| p.notes);
 
         let secret = match input.secret {
             Some(s) if !s.is_empty() => Some(s),
             _ => existing_secret,
+        };
+        let notes = match input.notes {
+            Some(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            None => existing_notes,
         };
 
         let payload = HostPayload {
@@ -260,6 +256,7 @@ impl Database {
             secret,
             key_path: input.key_path.clone(),
             transport: transport.clone(),
+            notes: notes.clone(),
         };
         let enc = self.encrypt_json(&payload, &id)?;
 
@@ -283,6 +280,7 @@ impl Database {
             auth_type: input.auth_type,
             key_path: input.key_path,
             transport,
+            notes,
             updated_at,
         })
     }
@@ -305,9 +303,44 @@ impl Database {
             auth_type: p.auth_type,
             key_path: p.key_path,
             transport: p.transport,
+            notes: p.notes,
             updated_at,
         };
         Ok((cfg, p.secret))
+    }
+
+    /// 更新主机档案（AI 运维备注 / 项目路径 / 架构 / 禁忌），不影响原有密文凭据
+    pub fn update_host_notes(&self, id: &str, notes: Option<String>) -> Result<HostConfig> {
+        let conn = self.conn.lock().unwrap();
+        let blob: Vec<u8> = conn.query_row(
+            "SELECT payload_enc FROM hosts_enc WHERE id = ?1 AND deleted_at IS NULL",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let mut p: HostPayload = self.decrypt_json(&blob, id)?;
+        let cleaned = notes
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        p.notes = cleaned.clone();
+        let updated_at = now_ms();
+        let enc = self.encrypt_json(&p, id)?;
+        conn.execute(
+            "UPDATE hosts_enc SET payload_enc = ?1, updated_at = ?2 WHERE id = ?3",
+            params![enc, updated_at, id],
+        )?;
+        Ok(HostConfig {
+            id: id.to_string(),
+            group_name: p.group_name,
+            name: p.name,
+            host: p.host,
+            port: p.port,
+            username: p.username,
+            auth_type: p.auth_type,
+            key_path: p.key_path,
+            transport: p.transport,
+            notes: cleaned,
+            updated_at,
+        })
     }
 
     pub fn delete_host(&self, id: &str) -> Result<()> {
@@ -488,132 +521,6 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_db_connections(&self) -> Result<Vec<DbConnectionConfig>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, payload_enc, updated_at FROM db_connections_enc WHERE deleted_at IS NULL",
-        )?;
-        let raw_rows: Vec<(String, Vec<u8>, i64)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        let mut list = Vec::with_capacity(raw_rows.len());
-        for (id, blob, updated_at) in raw_rows {
-            let p: DbConnPayload = self.decrypt_json(&blob, &id)?;
-            list.push(DbConnectionConfig {
-                id,
-                name: p.name,
-                db_type: p.db_type,
-                host: p.host,
-                port: p.port,
-                username: p.username,
-                default_db: p.default_db,
-                ssh_host_id: p.ssh_host_id,
-                updated_at,
-            });
-        }
-        list.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(list)
-    }
-
-    pub fn save_db_connection(&self, input: DbConnectionInput) -> Result<DbConnectionConfig> {
-        let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let updated_at = now_ms();
-        let default_db = input
-            .default_db
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let ssh_host_id = input
-            .ssh_host_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let conn = self.conn.lock().unwrap();
-        let existing_password: Option<String> = conn
-            .query_row(
-                "SELECT payload_enc FROM db_connections_enc WHERE id = ?1",
-                params![id],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .ok()
-            .and_then(|blob| self.decrypt_json::<DbConnPayload>(&blob, &id).ok())
-            .and_then(|p| p.password);
-
-        let password = match input.password {
-            Some(s) if !s.is_empty() => Some(s),
-            _ => existing_password,
-        };
-
-        let payload = DbConnPayload {
-            name: input.name.clone(),
-            db_type: input.db_type.clone(),
-            host: input.host.clone(),
-            port: input.port,
-            username: input.username.clone(),
-            password,
-            default_db: default_db.clone(),
-            ssh_host_id: ssh_host_id.clone(),
-        };
-        let enc = self.encrypt_json(&payload, &id)?;
-
-        conn.execute(
-            "INSERT INTO db_connections_enc (id, payload_enc, updated_at, deleted_at)
-             VALUES (?1, ?2, ?3, NULL)
-             ON CONFLICT(id) DO UPDATE SET
-                payload_enc = excluded.payload_enc,
-                updated_at = excluded.updated_at,
-                deleted_at = NULL",
-            params![id, enc, updated_at],
-        )?;
-
-        Ok(DbConnectionConfig {
-            id,
-            name: input.name,
-            db_type: input.db_type,
-            host: input.host,
-            port: input.port,
-            username: input.username,
-            default_db,
-            ssh_host_id,
-            updated_at,
-        })
-    }
-
-    pub fn get_db_connection_with_secret(
-        &self,
-        id: &str,
-    ) -> Result<(DbConnectionConfig, Option<String>)> {
-        let conn = self.conn.lock().unwrap();
-        let (blob, updated_at): (Vec<u8>, i64) = conn.query_row(
-            "SELECT payload_enc, updated_at FROM db_connections_enc WHERE id = ?1 AND deleted_at IS NULL",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let p: DbConnPayload = self.decrypt_json(&blob, id)?;
-        let cfg = DbConnectionConfig {
-            id: id.to_string(),
-            name: p.name,
-            db_type: p.db_type,
-            host: p.host,
-            port: p.port,
-            username: p.username,
-            default_db: p.default_db,
-            ssh_host_id: p.ssh_host_id,
-            updated_at,
-        };
-        Ok((cfg, p.password))
-    }
-
-    pub fn delete_db_connection(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let ts = now_ms();
-        conn.execute(
-            "UPDATE db_connections_enc SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
-            params![ts, id],
-        )?;
-        Ok(())
-    }
-
     /// 读取加密的应用元数据（如授权证书、远程策略缓存、单调时钟高水位）
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
@@ -705,6 +612,7 @@ fn migrate_plaintext_db_atomically(path: &Path, vault: &Vault) -> Result<()> {
                     secret: decrypt_legacy_secret(row.get(7)?),
                     key_path: row.get(8)?,
                     transport: TransportMode::from_str(&row.get::<_, String>(9)?),
+                    notes: None,
                 };
                 let updated_at: i64 = row.get(10)?;
                 let deleted_at: Option<i64> = row.get(11)?;
@@ -739,35 +647,7 @@ fn migrate_plaintext_db_atomically(path: &Path, vault: &Vault) -> Result<()> {
             }
         }
 
-        // 3. db_connections -> db_connections_enc
-        if table_exists(&old, "db_connections") {
-            let mut stmt = old.prepare(
-                "SELECT id, name, db_type, host, port, username, password_enc, default_db, ssh_host_id, updated_at, deleted_at FROM db_connections",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let payload = DbConnPayload {
-                    name: row.get(1)?,
-                    db_type: DbType::from_str(&row.get::<_, String>(2)?),
-                    host: row.get(3)?,
-                    port: row.get::<_, i64>(4)? as u16,
-                    username: row.get(5)?,
-                    password: decrypt_legacy_secret(row.get(6)?),
-                    default_db: row.get(7)?,
-                    ssh_host_id: row.get(8)?,
-                };
-                let updated_at: i64 = row.get(9)?;
-                let deleted_at: Option<i64> = row.get(10)?;
-                let enc = vault.encrypt_with_aad(&serde_json::to_vec(&payload)?, id.as_bytes())?;
-                new_conn.execute(
-                    "INSERT OR REPLACE INTO db_connections_enc (id, payload_enc, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![id, enc, updated_at, deleted_at],
-                )?;
-            }
-        }
-
-        // 4. known_hosts -> known_hosts_enc
+        // 3. known_hosts -> known_hosts_enc
         if table_exists(&old, "known_hosts") {
             let mut stmt =
                 old.prepare("SELECT host_port, fingerprint, updated_at FROM known_hosts")?;
@@ -842,22 +722,11 @@ mod tests {
                 secret: Some("TopSecretSSH!".into()),
                 key_path: None,
                 transport: Some(TransportMode::Direct),
+                notes: Some("项目目录 /opt/web，勿动 8080".into()),
             })
             .unwrap();
         db.verify_or_trust_host_key("10.88.99.123", 2222, "SHA256:abcdef1234567890")
             .unwrap();
-        db.save_db_connection(DbConnectionInput {
-            id: None,
-            name: "billing-pg".into(),
-            db_type: DbType::Postgres,
-            host: "10.88.99.200".into(),
-            port: 5432,
-            username: "pgadmin".into(),
-            password: Some("PgSecret999!".into()),
-            default_db: Some("billing".into()),
-            ssh_host_id: Some(host.id.clone()),
-        })
-        .unwrap();
 
         // 验证正常解密读回
         let (loaded, sec) = db.get_host_with_secret(&host.id).unwrap();
@@ -883,10 +752,6 @@ mod tests {
             "superops",
             "TopSecretSSH!",
             "SHA256:abcdef1234567890",
-            "billing-pg",
-            "10.88.99.200",
-            "pgadmin",
-            "PgSecret999!",
         ] {
             assert!(
                 !raw_lossy.contains(sensitive),

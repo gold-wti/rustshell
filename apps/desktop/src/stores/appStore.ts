@@ -1,16 +1,10 @@
 import { create } from "zustand";
-import { DbConnectionConfig, HostConfig } from "../api/tauri";
-
-export type BottomPanelTab = "sftp" | "docker" | "systemd" | "cron";
+import { HostConfig } from "../api/tauri";
 
 export interface TerminalTab {
   tabId: string;
-  kind: "ssh" | "docker" | "docker-workspace" | "db";
   title: string;
-  host?: HostConfig;
-  dbConfig?: DbConnectionConfig;
-  parentSessionId?: string;
-  containerId?: string;
+  host: HostConfig;
   sessionId?: string;
   status: "connecting" | "connected" | "error" | "closed";
   error?: string;
@@ -22,18 +16,8 @@ interface AppStore {
   tabs: TerminalTab[];
   activeTabId: string | null;
   bottomOpen: boolean;
-  bottomTab: BottomPanelTab;
-  sftpJumpRequest: { path: string; nonce: number } | null;
   setHosts: (hosts: HostConfig[]) => void;
   openTab: (host: HostConfig) => void;
-  openContainerTab: (
-    host: HostConfig,
-    parentSessionId: string,
-    containerId: string,
-    containerName: string
-  ) => void;
-  openDockerWorkspaceTab: (host: HostConfig, parentSessionId: string) => void;
-  openDbTab: (dbConfig: DbConnectionConfig) => void;
   duplicateTab: (tabId: string) => void;
   disconnectTab: (tabId: string) => void;
   reconnectTab: (tabId: string) => void;
@@ -44,8 +28,6 @@ interface AppStore {
   closeAllTabs: () => void;
   setActiveTab: (tabId: string) => void;
   toggleBottom: () => void;
-  setBottomTab: (tab: BottomPanelTab) => void;
-  jumpToSftpPath: (hostId: string, path: string) => void;
 }
 
 export const useAppStore = create<AppStore>((set) => ({
@@ -53,8 +35,6 @@ export const useAppStore = create<AppStore>((set) => ({
   tabs: [],
   activeTabId: null,
   bottomOpen: true,
-  bottomTab: "sftp",
-  sftpJumpRequest: null,
   setHosts: (hosts) => set({ hosts }),
   openTab: (host) =>
     set((state) => {
@@ -64,77 +44,8 @@ export const useAppStore = create<AppStore>((set) => ({
           ...state.tabs,
           {
             tabId,
-            kind: "ssh",
             title: host.name,
             host,
-            status: "connecting",
-            reconnectNonce: 0,
-          },
-        ],
-        activeTabId: tabId,
-      };
-    }),
-  openContainerTab: (host, parentSessionId, containerId, containerName) =>
-    set((state) => {
-      const tabId = crypto.randomUUID();
-      return {
-        tabs: [
-          ...state.tabs,
-          {
-            tabId,
-            kind: "docker",
-            title: containerName,
-            host,
-            parentSessionId,
-            containerId,
-            status: "connecting",
-            reconnectNonce: 0,
-          },
-        ],
-        activeTabId: tabId,
-      };
-    }),
-  openDockerWorkspaceTab: (host, parentSessionId) =>
-    set((state) => {
-      const existing = state.tabs.find(
-        (t) => t.kind === "docker-workspace" && t.host?.id === host.id
-      );
-      if (existing) {
-        return {
-          tabs: state.tabs.map((t) =>
-            t.tabId === existing.tabId ? { ...t, parentSessionId } : t
-          ),
-          activeTabId: existing.tabId,
-        };
-      }
-      const tabId = crypto.randomUUID();
-      return {
-        tabs: [
-          ...state.tabs,
-          {
-            tabId,
-            kind: "docker-workspace",
-            title: `Docker · ${host.name}`,
-            host,
-            parentSessionId,
-            status: "connected",
-            reconnectNonce: 0,
-          },
-        ],
-        activeTabId: tabId,
-      };
-    }),
-  openDbTab: (dbConfig) =>
-    set((state) => {
-      const tabId = crypto.randomUUID();
-      return {
-        tabs: [
-          ...state.tabs,
-          {
-            tabId,
-            kind: "db",
-            title: dbConfig.name,
-            dbConfig,
             status: "connecting",
             reconnectNonce: 0,
           },
@@ -217,21 +128,4 @@ export const useAppStore = create<AppStore>((set) => ({
   closeAllTabs: () => set({ tabs: [], activeTabId: null }),
   setActiveTab: (tabId) => set({ activeTabId: tabId }),
   toggleBottom: () => set((state) => ({ bottomOpen: !state.bottomOpen })),
-  setBottomTab: (bottomTab) => set({ bottomTab, bottomOpen: true }),
-  jumpToSftpPath: (hostId, path) =>
-    set((state) => {
-      const sshTab =
-        state.tabs.find(
-          (t) =>
-            t.kind === "ssh" &&
-            t.host?.id === hostId &&
-            t.status === "connected"
-        ) ?? state.tabs.find((t) => t.kind === "ssh" && t.host?.id === hostId);
-      return {
-        activeTabId: sshTab ? sshTab.tabId : state.activeTabId,
-        bottomOpen: true,
-        bottomTab: "sftp",
-        sftpJumpRequest: { path, nonce: Date.now() },
-      };
-    }),
 }));

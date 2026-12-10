@@ -64,6 +64,8 @@ pub struct HostConfig {
     pub auth_type: AuthType,
     pub key_path: Option<String>,
     pub transport: TransportMode,
+    #[serde(default)]
+    pub notes: Option<String>,
     pub updated_at: i64,
 }
 
@@ -80,6 +82,8 @@ pub struct HostInput {
     pub secret: Option<String>,
     pub key_path: Option<String>,
     pub transport: Option<TransportMode>,
+    #[serde(default)]
+    pub notes: Option<String>,
 }
 
 /// 预留：命令与路径历史记录（未来挂 FTS5 全文搜索与多设备同步）
@@ -91,57 +95,4 @@ pub struct CommandHistoryEntry {
     pub cwd: Option<String>,
     pub used_count: i64,
     pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DbType {
-    Mysql,
-    Postgres,
-    Redis,
-}
-
-impl DbType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Mysql => "mysql",
-            Self::Postgres => "postgres",
-            Self::Redis => "redis",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "postgres" => Self::Postgres,
-            "redis" => Self::Redis,
-            _ => Self::Mysql,
-        }
-    }
-}
-
-/// 数据库连接配置（支持绑定已有 SSH 主机自动走内网隧道）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DbConnectionConfig {
-    pub id: String,
-    pub name: String,
-    pub db_type: DbType,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub default_db: Option<String>,
-    pub ssh_host_id: Option<String>,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DbConnectionInput {
-    pub id: Option<String>,
-    pub name: String,
-    pub db_type: DbType,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub password: Option<String>,
-    pub default_db: Option<String>,
-    pub ssh_host_id: Option<String>,
 }
